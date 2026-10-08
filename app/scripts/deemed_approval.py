@@ -24,6 +24,13 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config", "app.ini")
 with open(CONFIG_PATH) as fh:
     config.read_file(fh)
 
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+
+def now_ist():
+    return datetime.now(IST).replace(tzinfo=None)
+
 SLA_DAYS = config.getint("pension", "sla_days")
 SMS_GATEWAY_URL = config.get("app", "sms_gateway_url")
 
@@ -37,21 +44,23 @@ def main():
         password=config.get("database", "password"),
     )
     cur = conn.cursor()
-    cutoff = datetime.now() - timedelta(days=SLA_DAYS)
+    curr_time = now_ist()
+    cutoff = curr_time - timedelta(days=SLA_DAYS)
     cur.execute(
         """UPDATE applications
            SET status = 'DEEMED_APPROVED', decided_at = %s, decided_by = 'RTPS-AUTO'
            WHERE status = 'PENDING' AND submitted_at < %s
            RETURNING application_no, mobile""",
-        (datetime.now(), cutoff))
+        (curr_time, cutoff))
     rows = cur.fetchall()
     cur.execute("SELECT id FROM applications WHERE status = 'DEEMED_APPROVED' "
                 "AND decided_by = 'RTPS-AUTO' AND decided_at >= %s",
-                (datetime.now() - timedelta(minutes=1),))
+                (curr_time - timedelta(minutes=1),))
     for (app_id,) in cur.fetchall():
         cur.execute("INSERT INTO audit_log (application_id, action, actor, note, at) "
                     "VALUES (%s, 'DEEMED_APPROVED', 'system:rtps-cron', "
-                    "'not processed within SLA', %s)", (app_id, datetime.now()))
+                    "'not processed within SLA', %s)", (app_id, curr_time))
+
     conn.commit()
     for app_no, mobile in rows:
         try:

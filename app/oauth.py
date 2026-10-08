@@ -386,14 +386,26 @@ def login():
                     _update_request(rid, pending_mobile=mobile)
                     req["pending_mobile"] = mobile
         else:
-            if (portal.ADMIN_PASSWORD and request.form.get("username") == portal.ADMIN_USERNAME and
-                    request.form.get("password") == portal.ADMIN_PASSWORD):
+            u = request.form.get("username", "").strip()
+            p = request.form.get("password", "")
+            portal.init_db_schema()
+            conn = portal.get_db()
+            cur = conn.cursor()
+            cur.execute("SELECT username FROM officer_users WHERE username = %s AND password_hash = %s",
+                        (u, portal.hash_password(p)))
+            row = cur.fetchone()
+            cur.close(); conn.close()
+            if row:
+                _update_request(rid, subject="officer:" + row[0])
+                return redirect(url_for("oauth.consent", rid=rid))
+            elif (portal.ADMIN_PASSWORD and u == portal.ADMIN_USERNAME and p == portal.ADMIN_PASSWORD):
                 _update_request(rid, subject="officer:" + portal.ADMIN_USERNAME)
                 return redirect(url_for("oauth.consent", rid=rid))
             flash("Invalid credentials.")
     return render_template("oauth_login.html", rid=rid, role=role,
                            client_name=req["params"]["client_name"],
                            pending_mobile=req["pending_mobile"])
+
 
 
 @oauth.route("/oauth/consent", methods=["GET", "POST"])

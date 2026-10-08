@@ -214,6 +214,121 @@ def create_application(cur, mobile, cleaned):
     return new_id, app_no
 
 
+def verify_file_magic(content, filename):
+    fn = (filename or "").lower()
+    ext = fn.rsplit(".", 1)[-1] if "." in fn else ""
+    if ext not in ("pdf", "jpg", "jpeg", "png"):
+        return False, "Please upload a JPG, PNG or PDF file."
+    if len(content) > 5 * 1024 * 1024:
+        return False, "File is larger than 5 MB. Please upload a smaller file."
+    
+    if ext == "pdf":
+        if not content.startswith(b"%PDF-"):
+            return False, "Uploaded file content is not a valid PDF."
+    elif ext in ("jpg", "jpeg"):
+        if not (content.startswith(b"\xff\xd8\xff") or b"JFIF" in content[:20] or b"Exif" in content[:20]):
+            return False, "Uploaded file content is not a valid JPEG image."
+    elif ext == "png":
+        if not content.startswith(b"\x89PNG\r\n\x1a\n"):
+            return False, "Uploaded file content is not a valid PNG image."
+    return True, ""
+
+
+def submit_application_for(mobile, data, doc_path, channel="web"):
+    """Unified single function for submitting an application across Web UI and MCP."""
+    errors, cleaned = validate_application(data, doc_path)
+    if errors:
+        return False, errors, None
+    
+    conn = get_db()
+    cur = conn.cursor()
+    existing = active_application(cur, mobile)
+    if existing:
+        cur.close(); conn.close()
+        return False, ["Application %s (%s) already exists for this mobile number." % (existing[1], existing[2])], None
+    
+    new_id, app_no = create_application(cur, mobile, cleaned)
+    if channel != "web":
+        write_audit(cur, new_id, "CHANNEL", "system:%s" % channel, "Submitted via %s channel" % channel)
+    conn.commit()
+    cur.close(); conn.close()
+    
+    send_sms(mobile, "Sewa Setu: application %s received. Track at the status portal with mobile no. and password (DOB as DDMMYYYY)." % app_no)
+    return True, app_no, new_id
+
+
+def decide_application(app_id, new_status, reason_code="", reason_text="", actor="admin", channel="web"):
+    """Unified approve/reject decision logic used by Officer UI and Officer MCP."""
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        """UPDATE applications
+           SET status = %s, decided_at = %s, decided_by = %s,
+               reason_code = %s, reason_text = %s
+           WHERE id = %s AND status = 'PENDING'
+           RETURNING application_no, mobile""",
+        (new_status, now_ist(), actor, reason_code or None, reason_text or None, app_id)
+    )
+    row = cur.fetchone()
+    if row:
+        app_no, mobile = row
+        note_str = ("[%s] %s" % (reason_code, reason_text)).strip() if reason_code else (reason_text or "")
+        write_audit(cur, app_id, new_status, "officer:%s" % actor, note_str[:500])
+        conn.commit()
+        cur.close(); conn.close()
+        sms_msg = "Sewa Setu: your pension application %s has been %s." % (app_no, new_status.lower())
+        if new_status == "REJECTED" and (reason_text or reason_code):
+            sms_msg += " Reason: %s" % (reason_text or reason_code)
+        send_sms(mobile, sms_msg)
+        return True, "Application %s %s." % (app_no, new_status.lower())
+    else:
+        cur.close(); conn.close()
+        return False, "Only a PENDING application can be decided."
+
+
+def init_db_schema():
+    """Ensure database schema is up-to-date and seed officer accounts."""
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("ALTER TABLE applications ADD COLUMN IF NOT EXISTS reason_code VARCHAR(50);")
+        cur.execute("ALTER TABLE applications ADD COLUMN IF NOT EXISTS reason_text TEXT;")
+        cur.execute("ALTER TABLE otps ADD COLUMN IF NOT EXISTS attempts INTEGER DEFAULT 0;")
+        cur.execute("ALTER TABLE otps ADD COLUMN IF NOT EXISTS invalidated BOOLEAN DEFAULT FALSE;")
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS officer_users (
+            id SERIAL PRIMARY KEY,
+            username VARCHAR(50) UNIQUE NOT NULL,
+            password_hash VARCHAR(80) NOT NULL,
+            full_name VARCHAR(100) NOT NULL,
+            block VARCHAR(50),
+            role VARCHAR(20) DEFAULT 'OFFICER',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """)
+        officers = [
+            ("admin", ADMIN_PASSWORD or "admin123", "Super Administrator", None, "SUPERADMIN"),
+            ("officer_sonari", "officer123", "Sonari Block Officer", "Sonari", "OFFICER"),
+            ("officer_rajapara", "officer123", "Rajapara Block Officer", "Rajapara", "OFFICER"),
+            ("officer_dhemaji", "officer123", "Dhemaji Pathar Block Officer", "Dhemaji Pathar", "OFFICER"),
+            ("officer_borgaon", "officer123", "Borgaon Block Officer", "Borgaon", "OFFICER"),
+            ("officer_namti", "officer123", "Namti Block Officer", "Namti", "OFFICER"),
+            ("officer_khelua", "officer123", "Khelua Block Officer", "Khelua", "OFFICER"),
+        ]
+        for u, p, name, blk, role in officers:
+            cur.execute("SELECT count(*) FROM officer_users WHERE username = %s", (u,))
+            if cur.fetchone()[0] == 0:
+                cur.execute("INSERT INTO officer_users (username, password_hash, full_name, block, role) VALUES (%s, %s, %s, %s, %s)",
+                            (u, hash_password(p), name, blk, role))
+        conn.commit()
+        cur.close(); conn.close()
+    except Exception as e:
+        if app:
+            app.logger.warning("init_db_schema failed: %s" % e)
+
+
+
+
 # ---------------------------------------------------------------------------
 # Public pages
 # ---------------------------------------------------------------------------
@@ -373,35 +488,25 @@ def declaration():
 def handle_submission():
     mobile = session.get("verified_mobile")
     data = session.get("form_data", {})
-    errors, cleaned = validate_application(data, session.get("doc_path", ""))
-    if errors:
-        flash("Please correct the following before submitting: " + "; ".join(errors) + ".")
-        return redirect(url_for("form_step", step=1))
+    doc_path = session.get("doc_path", "")
+    
+    success, result, new_id = submit_application_for(mobile, data, doc_path, channel="web")
+    if not success:
+        if isinstance(result, list):
+            flash("Please correct the following before submitting: " + "; ".join(result) + ".")
+            return redirect(url_for("form_step", step=1))
+        else:
+            flash(result)
+            return redirect(url_for("index"))
 
-    conn = get_db()
-    cur = conn.cursor()
-    existing = active_application(cur, mobile)
-    if existing:
-        cur.close(); conn.close()
-        flash("Application %s (%s) already exists for this mobile number. A pending "
-              "application can be withdrawn from the status portal if you need to "
-              "apply afresh." % (existing[1], existing[2]))
-        return redirect(url_for("index"))
-
-    new_id, app_no = create_application(cur, mobile, cleaned)
-    conn.commit()
-    cur.close(); conn.close()
-
+    app_no = result
     session.pop("form_data", None)
     session.pop("doc_path", None)
     session.pop("verified_mobile", None)
-    # The applicant just proved ownership of this mobile by OTP, so let them
-    # see their application and download the acknowledgment without a second login.
     session["logged_in"] = True
     session["portal_mobile"] = mobile
-    send_sms(mobile, "Sewa Setu: application %s received. Track at the status portal "
-                     "with mobile no. and password (DOB as DDMMYYYY)." % app_no)
     return render_template("confirmation.html", app_no=app_no, app_id=new_id)
+
 
 
 def generate_acknowledgment(cur, app_id):
@@ -476,7 +581,7 @@ def view_application(app_id):
     conn = get_db()
     cur = conn.cursor()
     cur.execute("SELECT application_no, applicant_name, mobile, dob, village, block, "
-                "bank_account, ifsc, status, submitted_at, decided_at "
+                "bank_account, ifsc, status, submitted_at, decided_at, reason_code, reason_text "
                 "FROM applications WHERE id = %s AND mobile = %s",
                 (app_id, session.get("portal_mobile")))
     row = cur.fetchone()
@@ -498,7 +603,7 @@ def withdraw_application(app_id):
     cur.execute("UPDATE applications SET status = 'WITHDRAWN', decided_at = %s, "
                 "decided_by = 'APPLICANT' WHERE id = %s AND mobile = %s "
                 "AND status = 'PENDING' RETURNING application_no",
-                (datetime.now(), app_id, mobile))
+                (now_ist(), app_id, mobile))
     row = cur.fetchone()
     if row:
         write_audit(cur, app_id, "WITHDRAW", "applicant:%s" % mobile)
@@ -559,17 +664,34 @@ def reset_password():
 
 
 # ---------------------------------------------------------------------------
-# Admin
+# Admin & Officer Portal
 # ---------------------------------------------------------------------------
 
 @app.route("/admin", methods=["GET", "POST"])
 def admin_login():
     if request.method == "POST":
-        if (ADMIN_PASSWORD and request.form.get("username") == ADMIN_USERNAME and
-                request.form.get("password") == ADMIN_PASSWORD):
+        u = request.form.get("username", "").strip()
+        p = request.form.get("password", "")
+        init_db_schema()
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT username, block, role, full_name FROM officer_users WHERE username = %s AND password_hash = %s",
+                    (u, hash_password(p)))
+        row = cur.fetchone()
+        cur.close(); conn.close()
+        if row:
+            session["logged_in"] = True
+            session["admin"] = True
+            session["admin_user"] = row[0]
+            session["officer_block"] = row[1]
+            session["officer_role"] = row[2]
+            return redirect(url_for("admin_dashboard"))
+        if (ADMIN_PASSWORD and u == ADMIN_USERNAME and p == ADMIN_PASSWORD):
             session["logged_in"] = True
             session["admin"] = True
             session["admin_user"] = ADMIN_USERNAME
+            session["officer_block"] = None
+            session["officer_role"] = "SUPERADMIN"
             return redirect(url_for("admin_dashboard"))
         flash("Invalid credentials.")
     return render_template("admin_login.html")
@@ -584,7 +706,7 @@ def admin_dashboard():
     cur.execute("SELECT status, count(*) FROM applications GROUP BY status")
     by_status = cur.fetchall()
     cur.execute("SELECT count(*) FROM applications WHERE status = 'PENDING' "
-                "AND submitted_at < %s", (datetime.now() - timedelta(days=SLA_DAYS),))
+                "AND submitted_at < %s", (now_ist() - timedelta(days=SLA_DAYS),))
     overdue = cur.fetchone()[0]
     cur.execute("SELECT block, count(*) FROM applications WHERE status = 'PENDING' "
                 "GROUP BY block ORDER BY count(*) DESC")
@@ -601,6 +723,7 @@ def admin_list():
     status = request.args.get("status", "PENDING")
     mobile = request.args.get("mobile", "").strip()
     page = int(request.args.get("page", 1))
+    officer_block = session.get("officer_block")
     conn = get_db()
     cur = conn.cursor()
     if mobile:
@@ -608,6 +731,11 @@ def admin_list():
                     "submitted_at FROM applications WHERE mobile = %s ORDER BY submitted_at ASC",
                     (mobile,))
         status = "mobile %s" % mobile
+    elif officer_block:
+        cur.execute("SELECT id, application_no, applicant_name, mobile, block, status, "
+                    "submitted_at FROM applications WHERE status = %s AND block = %s "
+                    "ORDER BY submitted_at ASC LIMIT 50 OFFSET %s",
+                    (status, officer_block, (page - 1) * 50))
     else:
         cur.execute("SELECT id, application_no, applicant_name, mobile, block, status, "
                     "submitted_at FROM applications WHERE status = %s "
@@ -626,7 +754,7 @@ def admin_view(app_id):
     cur = conn.cursor()
     cur.execute("SELECT application_no, applicant_name, mobile, dob, gender, "
                 "marital_status, village, block, bank_account, ifsc, doc_path, "
-                "status, submitted_at, decided_at, decided_by "
+                "status, submitted_at, decided_at, decided_by, reason_code, reason_text "
                 "FROM applications WHERE id = %s", (app_id,))
     row = cur.fetchone()
     if not row:
@@ -639,40 +767,96 @@ def admin_view(app_id):
     return render_template("admin_view.html", a=row, app_id=app_id, audit=audit)
 
 
-def _admin_decide(app_id, new_status, note):
+def _admin_decide(app_id, new_status, reason_code="", note=""):
     """Approve/reject a PENDING application, recording who decided and when."""
     if not session.get("admin"):
         abort(403)
     actor = session.get("admin_user", ADMIN_USERNAME)
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("UPDATE applications SET status = %s, decided_at = %s, decided_by = %s "
-                "WHERE id = %s AND status = 'PENDING' RETURNING application_no",
-                (new_status, datetime.now(), actor, app_id))
-    row = cur.fetchone()
-    if row:
-        write_audit(cur, app_id, new_status, "admin:%s" % actor, note)
-        conn.commit()
-        flash("Application %s %s." % (row[0], new_status.lower()))
-    else:
-        flash("Only a pending application can be decided.")
-    cur.close(); conn.close()
+    success, msg = decide_application(app_id, new_status, reason_code=reason_code, reason_text=note, actor=actor, channel="web")
+    flash(msg)
     return redirect(url_for("admin_view", app_id=app_id))
 
 
 @app.route("/admin/approve/<int:app_id>", methods=["POST"])
 def admin_approve(app_id):
-    return _admin_decide(app_id, "APPROVED", request.form.get("note", ""))
+    return _admin_decide(app_id, "APPROVED", reason_code="", note=request.form.get("note", ""))
 
 
 @app.route("/admin/reject/<int:app_id>", methods=["POST"])
 def admin_reject(app_id):
-    return _admin_decide(app_id, "REJECTED", request.form.get("note", ""))
+    return _admin_decide(app_id, "REJECTED", reason_code=request.form.get("reason_code", "OTHER"), note=request.form.get("note", ""))
+
 
 
 from oauth import oauth as _oauth_blueprint   # noqa: E402  (needs the definitions above)
+from mcp_server import mcp_bp as _mcp_blueprint
+
 app.register_blueprint(_oauth_blueprint)
+app.register_blueprint(_mcp_blueprint)
+
+
+@app.route("/eval-dashboard")
+def eval_dashboard():
+    init_db_schema()
+    conn = get_db()
+    cur = conn.cursor()
+    
+    cur.execute("SELECT count(*) FROM eval_runs")
+    if cur.fetchone()[0] == 0:
+        cur.close(); conn.close()
+        try:
+            sys.path.insert(0, os.path.join(BASE_DIR, "..", "evals"))
+            import eval_harness
+            eval_harness.run_evals()
+        except Exception as e:
+            app.logger.warning("eval_harness trigger failed: %s" % e)
+        conn = get_db()
+        cur = conn.cursor()
+        
+    cur.execute("SELECT run_id, persona_id, category, status, transcript, db_checks, error_msg, executed_at FROM eval_runs ORDER BY executed_at DESC")
+    rows = cur.fetchall()
+    cur.close(); conn.close()
+
+    
+    runs = []
+    total_runs = len(rows)
+    passed_runs = 0
+    cat_counts = {}
+    
+    for r in rows:
+        run_id, persona_id, category, status, transcript, db_checks, error_msg, executed_at = r
+        if status == "PASS":
+            passed_runs += 1
+            
+        if category not in cat_counts:
+            cat_counts[category] = {"total": 0, "pass": 0}
+        cat_counts[category]["total"] += 1
+        if status == "PASS":
+            cat_counts[category]["pass"] += 1
+            
+        runs.append({
+            "run_id": run_id,
+            "persona_id": persona_id,
+            "category": category,
+            "status": status,
+            "transcript": transcript or [],
+            "db_checks": db_checks or {},
+            "error_msg": error_msg or "",
+            "executed_at": executed_at.strftime("%Y-%m-%d %H:%M:%S") if executed_at else ""
+        })
+        
+    pass_rate = round((passed_runs / total_runs * 100), 1) if total_runs > 0 else 100.0
+    
+    return render_template(
+        "eval_dashboard.html",
+        runs=runs,
+        total_runs=total_runs,
+        passed_runs=passed_runs,
+        pass_rate=pass_rate,
+        cat_counts=cat_counts
+    )
 
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8000, debug=False)
+

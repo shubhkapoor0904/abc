@@ -20,7 +20,9 @@ CREATE TABLE IF NOT EXISTS applications (
     status          VARCHAR(20) DEFAULT 'PENDING',
     submitted_at    TIMESTAMP,
     decided_at      TIMESTAMP,
-    decided_by      VARCHAR(50)
+    decided_by      VARCHAR(50),
+    reason_code     VARCHAR(50),
+    reason_text     TEXT
 );
 
 -- Status portal accounts (created at submission time)
@@ -30,10 +32,61 @@ CREATE TABLE IF NOT EXISTS portal_users (
 );
 
 CREATE TABLE IF NOT EXISTS otps (
-    id         SERIAL PRIMARY KEY,
-    mobile     VARCHAR(15),
-    code       VARCHAR(6),
-    created_at TIMESTAMP
+    id          SERIAL PRIMARY KEY,
+    mobile      VARCHAR(15),
+    code        VARCHAR(6),
+    created_at  TIMESTAMP,
+    attempts    INTEGER DEFAULT 0,
+    invalidated BOOLEAN DEFAULT FALSE
+);
+
+-- Officer Accounts
+CREATE TABLE IF NOT EXISTS officer_users (
+    id            SERIAL PRIMARY KEY,
+    username      VARCHAR(50) UNIQUE NOT NULL,
+    password_hash VARCHAR(80) NOT NULL,
+    full_name     VARCHAR(100) NOT NULL,
+    block         VARCHAR(50), -- NULL for superuser admin
+    role          VARCHAR(20) DEFAULT 'OFFICER', -- OFFICER | SUPERADMIN
+    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Drafts for MCP applicant session
+CREATE TABLE IF NOT EXISTS applicant_drafts (
+    mobile      VARCHAR(15) PRIMARY KEY,
+    fields      JSONB,
+    doc_path    VARCHAR(200),
+    updated_at  TIMESTAMP
+);
+
+-- Upload Tokens
+CREATE TABLE IF NOT EXISTS upload_tokens (
+    token       VARCHAR(64) PRIMARY KEY,
+    mobile      VARCHAR(15) NOT NULL,
+    created_at  TIMESTAMP NOT NULL,
+    used_at     TIMESTAMP
+);
+
+-- Confirmation Submit Tokens
+CREATE TABLE IF NOT EXISTS submit_tokens (
+    token       VARCHAR(64) PRIMARY KEY,
+    mobile      VARCHAR(15) NOT NULL,
+    draft_hash  VARCHAR(64) NOT NULL,
+    created_at  TIMESTAMP NOT NULL,
+    used_at     TIMESTAMP
+);
+
+-- Eval Results for Dashboard
+CREATE TABLE IF NOT EXISTS eval_runs (
+    id           SERIAL PRIMARY KEY,
+    run_id       VARCHAR(64),
+    persona_id   VARCHAR(50),
+    category     VARCHAR(50),
+    status       VARCHAR(20),
+    transcript   JSONB,
+    db_checks    JSONB,
+    error_msg    TEXT,
+    executed_at  TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_app_mobile ON applications(mobile);
