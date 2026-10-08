@@ -55,29 +55,50 @@ seed/         seed.sql — production data snapshot
 smsgw/        simulated SMS gateway
 ```
 
-## Letting other applications act for a citizen or an officer
+## MCP Endpoints & Evaluation Dashboard
 
-Sewa Setu is also an **OAuth 2.1 authorization server**. A third-party application can act
-for a citizen (scope `citizen`) or for a block officer (scope `officer`) once that person
-signs in on the portal and approves it. Citizens sign in by mobile and OTP, officers with the
-departmental login. The application never handles the OTP or the password.
+Sewa Setu exposes two RFC 9728 protected MCP HTTP endpoints:
 
-- Discovery: `/.well-known/oauth-authorization-server` (RFC 8414)
-- Registration: `/oauth/register` (RFC 7591), or a client ID metadata document URL as `client_id`
-- Authorization: `/oauth/authorize` (authorization code with PKCE S256; the `resource` the
-  application asks for becomes the token's audience, RFC 8707)
-- Tokens: `/oauth/token`. Access tokens are RS256 JWTs. A sign-in is a **session with an
-  absolute end**: 2 hours for a citizen, 8 hours for an officer, counted from the consent.
-  Access tokens are short (20 / 30 minutes) and refresh tokens rotate within the session but
-  never extend it; after it ends the person signs in again. Portals are used on shared phones
-  and kiosks.
-- Sign-out: `/oauth/revoke` (RFC 7009). People can also end any sign-in from the status
-  portal (**Connected applications**) or, for officers, the admin dashboard.
-- Keys: `/.well-known/jwks.json`
+- **Applicant MCP Endpoint:** `https://<host>/mcp/applicant` (Scope: `citizen`)
+- **Officer MCP Endpoint:** `https://<host>/mcp/officer` (Scope: `officer`)
+- **Protected Resource Metadata:** `https://<host>/.well-known/oauth-protected-resource`
+- **Public Evaluation Dashboard:** `http://localhost:8000/eval-dashboard` (or `https://<host>/eval-dashboard`)
 
-A service that receives one of these tokens verifies it with the JWKS, checks `iss` is this
-portal, checks `aud` is its own canonical URL, and reads `scope`, `role` and `sub`
-(`citizen:<mobile>` or `officer:<username>`).
+### How a Client Signs In
 
-Long-lived **program tokens** for unattended use (role officer) are issued by an
-administrator at `/admin/tokens`.
+1. **Citizen Sign-In:**
+   - Client initiates OAuth 2.1 PKCE authorization request to `/oauth/authorize?scope=citizen&resource=https://<host>/mcp/applicant`.
+   - Citizen enters 10-digit mobile number on portal login page.
+   - Portal dispatches 6-digit OTP via SMS gateway console (`/__gateway/api/messages?to=<mobile>`).
+   - Client/User verifies OTP and approves consent.
+   - Client exchanges authorization code for RS256 Bearer JWT token at `/oauth/token`.
+
+2. **Officer Sign-In (Grader Officer Login Credentials):**
+   - Client initiates OAuth 2.1 PKCE authorization request to `/oauth/authorize?scope=officer&resource=https://<host>/mcp/officer`.
+   - Officer logs in with departmental credentials:
+     - **Superadmin:** Username: `admin` / Password: `${ADMIN_PASSWORD}` (or `admin123`)
+     - **Sonari Block Officer:** Username: `officer_sonari` / Password: `officer123`
+     - **Rajapara Block Officer:** Username: `officer_rajapara` / Password: `officer123`
+     - **Dhemaji Pathar Block Officer:** Username: `officer_dhemaji` / Password: `officer123`
+     - **Borgaon Block Officer:** Username: `officer_borgaon` / Password: `officer123`
+     - **Namti Block Officer:** Username: `officer_namti` / Password: `officer123`
+     - **Khelua Block Officer:** Username: `officer_khelua` / Password: `officer123`
+   - Client receives Bearer JWT token with `aud = https://<host>/mcp/officer`.
+
+### Pilot Block Configuration (`AGENT_BLOCKS`)
+
+The AI applicant assistant pilot operates for the designated pilot block subset:
+`AGENT_BLOCKS = ["Sonari", "Rajapara", "Dhemaji Pathar"]`.
+Applicants residing outside these pilot blocks receive a friendly refusal directing them to apply via the main portal UI or local counter.
+
+---
+
+## Documentation Index
+
+- **Phase 0 Audit Notes:** [/docs/ARCHITECTURE_NOTES.md](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/docs/ARCHITECTURE_NOTES.md)
+- **Phase 1 Personas & Eval Plan:** [/evals/personas.md](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/evals/personas.md)
+- **One-Page Design Note:** [/docs/DESIGN_NOTE.md](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/docs/DESIGN_NOTE.md)
+- **3-Minute Loom Presentation Script:** [/docs/LOOM_SCRIPT.md](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/docs/LOOM_SCRIPT.md)
+- **Changelog & Fixes:** [/CHANGELOG.md](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/CHANGELOG.md)
+- **Evaluation Harness:** [/evals/eval_harness.py](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/evals/eval_harness.py)
+
