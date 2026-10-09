@@ -1,0 +1,31 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Caches & virtual environments
+.venv/
+venv/
+ENV/
+.pytest_cache/
+
+# Local environments & secrets
+.env
+.env.local
+
+# Node / frontend dependencies
+node_modules/
+npm-debug.log*
+
+# Application uploads & runtime logs
+app/uploads/*
+!app/uploads/.gitkeep
+var/sewasetu/uploads/*
+var/log/sewasetu/*
+*.log
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
