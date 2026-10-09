@@ -75,8 +75,7 @@ def verify_mcp_auth(endpoint_type):
     # Check token revocation
     conn = portal.get_db()
     cur = conn.cursor()
-    cur.execute("SELECT 1 FROM oauth_refresh_tokens WHERE subject = %s AND revoked_at IS NOT NULL AND expires_at < %s",
-                (subject, datetime.now()))
+    cur.execute("SELECT 1 FROM oauth_refresh_tokens WHERE subject = %s AND revoked_at IS NOT NULL", (subject,))
     revoked = cur.fetchone()
     cur.close(); conn.close()
     if revoked:

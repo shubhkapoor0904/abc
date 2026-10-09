@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="steps">Assistant Upload Link</div>
+<h2>Upload Age Proof Document</h2>
+<p class="note">Uploading age proof document for mobile <b>{{ mobile }}</b>. Accepted formats: <b>JPG, PNG or PDF, up to 5 MB</b>.</p>
+<form method="post" enctype="multipart/form-data">
+  <input type="hidden" name="token" value="{{ token }}">
+  <label>Select Document</label>
+  <input type="file" name="document" required>
+  <p><button class="btn" type="submit">Upload Document</button></p>
+</form>
+{% endblock %}

@@ -221,7 +221,7 @@ def verify_file_magic(content, filename):
         return False, "Please upload a JPG, PNG or PDF file."
     if len(content) > 5 * 1024 * 1024:
         return False, "File is larger than 5 MB. Please upload a smaller file."
-    
+
     if ext == "pdf":
         if not content.startswith(b"%PDF-"):
             return False, "Uploaded file content is not a valid PDF."
@@ -239,20 +239,20 @@ def submit_application_for(mobile, data, doc_path, channel="web"):
     errors, cleaned = validate_application(data, doc_path)
     if errors:
         return False, errors, None
-    
+
     conn = get_db()
     cur = conn.cursor()
     existing = active_application(cur, mobile)
     if existing:
         cur.close(); conn.close()
         return False, ["Application %s (%s) already exists for this mobile number." % (existing[1], existing[2])], None
-    
+
     new_id, app_no = create_application(cur, mobile, cleaned)
     if channel != "web":
         write_audit(cur, new_id, "CHANNEL", "system:%s" % channel, "Submitted via %s channel" % channel)
     conn.commit()
     cur.close(); conn.close()
-    
+
     send_sms(mobile, "Sewa Setu: application %s received. Track at the status portal with mobile no. and password (DOB as DDMMYYYY)." % app_no)
     return True, app_no, new_id
 
@@ -286,6 +286,49 @@ def decide_application(app_id, new_status, reason_code="", reason_text="", actor
         return False, "Only a PENDING application can be decided."
 
 
+def verify_otp(mobile, code):
+    """
+    Verify OTP for a mobile number with brute-force protection (3-attempt lockout).
+    Returns (success, message).
+    """
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT id, code, created_at, attempts, invalidated FROM otps WHERE mobile = %s ORDER BY id DESC LIMIT 1", (mobile,))
+    row = cur.fetchone()
+    if not row:
+        cur.close(); conn.close()
+        return False, "No OTP found. Please request a new OTP."
+
+    otp_id, expected_code, created_at, attempts, invalidated = row
+    attempts = attempts or 0
+
+    if invalidated or attempts >= 3:
+        if not invalidated:
+            cur.execute("UPDATE otps SET invalidated = TRUE WHERE id = %s", (otp_id,))
+            conn.commit()
+        cur.close(); conn.close()
+        return False, "OTP has been locked due to too many failed attempts. Please request a new OTP."
+
+    age = (now_ist() - created_at).total_seconds()
+    if age > OTP_VALIDITY_SECONDS:
+        cur.close(); conn.close()
+        return False, "OTP expired. Please request a new OTP."
+
+    import secrets
+    if secrets.compare_digest(expected_code, code.strip()):
+        cur.close(); conn.close()
+        return True, "OTP verified successfully."
+    else:
+        new_attempts = attempts + 1
+        is_invalidated = new_attempts >= 3
+        cur.execute("UPDATE otps SET attempts = %s, invalidated = %s WHERE id = %s", (new_attempts, is_invalidated, otp_id))
+        conn.commit()
+        cur.close(); conn.close()
+        if is_invalidated:
+            return False, "OTP locked after 3 consecutive failed attempts. Please request a new OTP."
+        return False, f"Invalid OTP. {3 - new_attempts} attempt(s) remaining."
+
+
 def init_db_schema():
     """Ensure database schema is up-to-date and seed officer accounts."""
     try:
@@ -304,6 +347,44 @@ def init_db_schema():
             block VARCHAR(50),
             role VARCHAR(20) DEFAULT 'OFFICER',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """)
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS applicant_drafts (
+            mobile VARCHAR(15) PRIMARY KEY,
+            fields JSONB,
+            doc_path VARCHAR(200),
+            updated_at TIMESTAMP
+        );
+        """)
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS upload_tokens (
+            token VARCHAR(64) PRIMARY KEY,
+            mobile VARCHAR(15) NOT NULL,
+            created_at TIMESTAMP NOT NULL,
+            used_at TIMESTAMP
+        );
+        """)
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS submit_tokens (
+            token VARCHAR(64) PRIMARY KEY,
+            mobile VARCHAR(15) NOT NULL,
+            draft_hash VARCHAR(64) NOT NULL,
+            created_at TIMESTAMP NOT NULL,
+            used_at TIMESTAMP
+        );
+        """)
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS eval_runs (
+            id SERIAL PRIMARY KEY,
+            run_id VARCHAR(64),
+            persona_id VARCHAR(50),
+            category VARCHAR(50),
+            status VARCHAR(20),
+            transcript JSONB,
+            db_checks JSONB,
+            error_msg TEXT,
+            executed_at TIMESTAMP
         );
         """)
         officers = [
@@ -407,22 +488,68 @@ def verify():
         return redirect(url_for("apply"))
     if request.method == "POST":
         code = request.form.get("otp", "").strip()
-        conn = get_db()
-        cur = conn.cursor()
-        cur.execute("SELECT code, created_at FROM otps WHERE mobile = %s "
-                    "ORDER BY id DESC LIMIT 1", (mobile,))
-        row = cur.fetchone()
-        cur.close(); conn.close()
-        if row and row[0] == code:
-            age = (datetime.now() - row[1]).total_seconds()
-            if age > OTP_VALIDITY_SECONDS:
-                app.logger.warning("otp expired mobile=%s age=%ds" % (mobile, int(age)))
-                flash("OTP expired. Please request a new OTP.")
-                return redirect(url_for("apply"))
+        ok, msg = verify_otp(mobile, code)
+        if ok:
             session["verified_mobile"] = mobile
             return redirect(url_for("form_step", step=1))
-        flash("Invalid OTP.")
+        flash(msg)
     return render_template("verify.html", mobile=mobile)
+
+
+@app.route("/upload_mcp", methods=["GET", "POST"])
+def upload_mcp():
+    token = request.args.get("token") or request.form.get("token")
+    if not token:
+        flash("Invalid upload request: missing token.")
+        return redirect(url_for("index"))
+
+    conn = get_db(); cur = conn.cursor()
+    cur.execute("SELECT mobile, used_at FROM upload_tokens WHERE token = %s", (token.strip(),))
+    row = cur.fetchone()
+    if not row:
+        cur.close(); conn.close()
+        flash("Invalid or expired upload token.")
+        return redirect(url_for("index"))
+    if row[1] is not None:
+        cur.close(); conn.close()
+        flash("This upload link has already been used.")
+        return redirect(url_for("index"))
+
+    mobile = row[0]
+    if request.method == "POST":
+        f = request.files.get("document")
+        if not f or f.filename == "":
+            flash("Please choose a file to upload.")
+            return render_template("upload_mcp.html", token=token, mobile=mobile)
+        content = f.read()
+        safe_name = sanitize(f.filename)
+        valid_magic, magic_err = verify_file_magic(content, safe_name)
+        if not valid_magic:
+            flash(magic_err)
+            return render_template("upload_mcp.html", token=token, mobile=mobile)
+
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        import secrets
+        saved_filename = f"{mobile}_mcp_{secrets.token_hex(4)}_{safe_name}"
+        full_path = os.path.join(UPLOAD_DIR, saved_filename)
+        with open(full_path, "wb") as out:
+            out.write(content)
+
+        cur.execute("UPDATE upload_tokens SET used_at = %s WHERE token = %s", (now_ist(), token.strip()))
+        cur.execute("SELECT fields FROM applicant_drafts WHERE mobile = %s", (mobile,))
+        drow = cur.fetchone()
+        fields = drow[0] if drow and drow[0] else {}
+        import json
+        cur.execute(
+            """INSERT INTO applicant_drafts (mobile, fields, doc_path, updated_at)
+               VALUES (%s, %s, %s, %s)
+               ON CONFLICT (mobile) DO UPDATE SET doc_path = EXCLUDED.doc_path, updated_at = EXCLUDED.updated_at""",
+            (mobile, json.dumps(fields), full_path, now_ist())
+        )
+        conn.commit(); cur.close(); conn.close()
+        return render_template("upload_mcp_success.html")
+    cur.close(); conn.close()
+    return render_template("upload_mcp.html", token=token, mobile=mobile)
 
 
 @app.route("/form/<int:step>", methods=["GET", "POST"])
@@ -489,7 +616,7 @@ def handle_submission():
     mobile = session.get("verified_mobile")
     data = session.get("form_data", {})
     doc_path = session.get("doc_path", "")
-    
+
     success, result, new_id = submit_application_for(mobile, data, doc_path, channel="web")
     if not success:
         if isinstance(result, list):
@@ -800,7 +927,7 @@ def eval_dashboard():
     init_db_schema()
     conn = get_db()
     cur = conn.cursor()
-    
+
     cur.execute("SELECT count(*) FROM eval_runs")
     if cur.fetchone()[0] == 0:
         cur.close(); conn.close()
@@ -812,28 +939,28 @@ def eval_dashboard():
             app.logger.warning("eval_harness trigger failed: %s" % e)
         conn = get_db()
         cur = conn.cursor()
-        
+
     cur.execute("SELECT run_id, persona_id, category, status, transcript, db_checks, error_msg, executed_at FROM eval_runs ORDER BY executed_at DESC")
     rows = cur.fetchall()
     cur.close(); conn.close()
 
-    
+
     runs = []
     total_runs = len(rows)
     passed_runs = 0
     cat_counts = {}
-    
+
     for r in rows:
         run_id, persona_id, category, status, transcript, db_checks, error_msg, executed_at = r
         if status == "PASS":
             passed_runs += 1
-            
+
         if category not in cat_counts:
             cat_counts[category] = {"total": 0, "pass": 0}
         cat_counts[category]["total"] += 1
         if status == "PASS":
             cat_counts[category]["pass"] += 1
-            
+
         runs.append({
             "run_id": run_id,
             "persona_id": persona_id,
@@ -844,9 +971,9 @@ def eval_dashboard():
             "error_msg": error_msg or "",
             "executed_at": executed_at.strftime("%Y-%m-%d %H:%M:%S") if executed_at else ""
         })
-        
+
     pass_rate = round((passed_runs / total_runs * 100), 1) if total_runs > 0 else 100.0
-    
+
     return render_template(
         "eval_dashboard.html",
         runs=runs,
