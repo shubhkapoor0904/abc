@@ -26,6 +26,11 @@ mcp_bp = Blueprint("mcp", __name__)
 AGENT_BLOCKS = ["Sonari", "Rajapara", "Dhemaji Pathar"]
 VALID_REASON_CODES = ["UNDER_AGE", "MISSING_DOC", "INVALID_BANK", "DUPLICATE_CLAIM", "OUTSIDE_PILOT", "OTHER"]
 
+
+def is_safe_upload_path(base_dir, candidate_path):
+    """Validate that candidate_path is safely contained within base_dir using os.path.commonpath()."""
+    return portal.is_safe_upload_path(base_dir, candidate_path)
+
 # ---------------------------------------------------------------------------
 # Helper: RFC 9728 OAuth Protection & JWT Verification
 # ---------------------------------------------------------------------------
@@ -75,8 +80,18 @@ def verify_mcp_auth(endpoint_type):
     # Check token revocation
     conn = portal.get_db()
     cur = conn.cursor()
-    cur.execute("SELECT 1 FROM oauth_refresh_tokens WHERE subject = %s AND revoked_at IS NOT NULL", (subject,))
+    token_iat = claims.get("iat", 0)
+    cur.execute(
+        "SELECT 1 FROM oauth_refresh_tokens WHERE subject = %s AND revoked_at IS NOT NULL AND revoked_at >= to_timestamp(%s)",
+        (subject, token_iat)
+    )
     revoked = cur.fetchone()
+    if not revoked and claims.get("kind") == "program":
+        cur.execute(
+            "SELECT 1 FROM oauth_program_tokens WHERE jti = %s AND revoked_at IS NOT NULL",
+            (claims.get("jti"),)
+        )
+        revoked = cur.fetchone()
     cur.close(); conn.close()
     if revoked:
         resp = make_response(jsonify({"error": "invalid_token", "error_description": "Session has been revoked"}), 401)
@@ -256,14 +271,16 @@ def tool_attach_age_proof(mobile, file_content_base64=None, filename=None):
     except Exception:
         return {"error": "Invalid base64 encoding."}
         
-    safe_name = portal.sanitize(filename or "age_proof.jpg")
+    safe_name = portal.sanitize_filename(filename or "age_proof.jpg")
     valid_magic, magic_err = portal.verify_file_magic(content, safe_name)
     if not valid_magic:
         return {"error": magic_err}
         
     os.makedirs(portal.UPLOAD_DIR, exist_ok=True)
     saved_filename = f"{mobile}_{secrets.token_hex(4)}_{safe_name}"
-    full_path = os.path.join(portal.UPLOAD_DIR, saved_filename)
+    full_path = os.path.abspath(os.path.join(portal.UPLOAD_DIR, saved_filename))
+    if not portal.is_safe_upload_path(portal.UPLOAD_DIR, full_path):
+        return {"error": "Invalid filename path."}
     
     with open(full_path, "wb") as fh:
         fh.write(content)
@@ -350,7 +367,7 @@ def tool_submit_application(mobile, confirmation_token):
         
     conn = portal.get_db()
     cur = conn.cursor()
-    cur.execute("SELECT mobile, draft_hash, used_at FROM submit_tokens WHERE token = %s", (confirmation_token.strip(),))
+    cur.execute("SELECT mobile, draft_hash, used_at, created_at FROM submit_tokens WHERE token = %s", (confirmation_token.strip(),))
     tok_row = cur.fetchone()
     
     if not tok_row or tok_row[0] != mobile:
@@ -359,6 +376,9 @@ def tool_submit_application(mobile, confirmation_token):
     if tok_row[2] is not None:
         cur.close(); conn.close()
         return {"error": "Confirmation token has already been used."}
+    if tok_row[3] is not None and (portal.now_ist() - tok_row[3]).total_seconds() > 900:
+        cur.close(); conn.close()
+        return {"error": "Confirmation token has expired. Please call review_application again."}
         
     cur.execute("SELECT fields, doc_path FROM applicant_drafts WHERE mobile = %s", (mobile,))
     draft_row = cur.fetchone()

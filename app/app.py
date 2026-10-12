@@ -11,6 +11,7 @@ import os
 import io
 import re
 import random
+import secrets
 import hashlib
 import configparser
 from datetime import datetime, date, timedelta
@@ -69,10 +70,11 @@ except Exception:
 
 
 def get_db():
+    dbname = os.environ.get("SEWASETU_DB_NAME") or config.get("database", "name")
     return psycopg2.connect(
         host=config.get("database", "host"),
         port=config.get("database", "port"),
-        dbname=config.get("database", "name"),
+        dbname=dbname,
         user=config.get("database", "user"),
         password=config.get("database", "password"),
     )
@@ -106,13 +108,17 @@ def deadline_remaining():
 
 
 def new_application_no():
-    return "SSP" + datetime.now().strftime("%y") + str(random.randint(100000, 999999))
+    """Generate an unpredictable application number while preserving format and column limits.
+    Format: 'SSP' + 2-digit year (IST) + 8 cryptographically unpredictable digits.
+    Length: 13 characters, fits within VARCHAR(20) limit.
+    """
+    return "SSP" + now_ist().strftime("%y") + f"{secrets.randbelow(100000000):08d}"
 
 
 def write_audit(cur, app_id, action, actor, note=""):
     cur.execute("INSERT INTO audit_log (application_id, action, actor, note, at) "
                 "VALUES (%s, %s, %s, %s, %s)",
-                (app_id, action, actor, note, datetime.now()))
+                (app_id, action, actor, note, now_ist()))
 
 
 # ---------------------------------------------------------------------------
@@ -185,24 +191,51 @@ def active_application(cur, mobile):
     return cur.fetchone()
 
 
-def create_application(cur, mobile, cleaned):
+def create_application(cur, mobile, cleaned, submitted_at=None, max_retries=5):
     """Insert a validated application; ensure the status-portal account exists.
-
+    Handles uniqueness collisions on application_no with bounded retries and savepoints.
     The caller commits. Returns (id, application_no).
     """
-    app_no = new_application_no()
-    cur.execute(
-        """INSERT INTO applications
-           (application_no, applicant_name, mobile, dob, gender, marital_status,
-            husband_name, husband_employer, village, block, bank_account, ifsc,
-            doc_path, status, submitted_at)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s)
-           RETURNING id""",
-        (app_no, cleaned["applicant_name"], mobile, cleaned["dob"], cleaned["gender"],
-         cleaned["marital_status"], cleaned["husband_name"], cleaned["husband_employer"],
-         cleaned["village"], cleaned["block"], cleaned["bank_account"], cleaned["ifsc"],
-         cleaned["doc_path"], datetime.now()))
-    new_id = cur.fetchone()[0]
+    sub_time = submitted_at or now_ist()
+    new_id = None
+    app_no = None
+    last_err = None
+
+    for attempt in range(max_retries):
+        app_no = new_application_no()
+        try:
+            cur.execute("SAVEPOINT create_app_savepoint")
+            cur.execute(
+                """INSERT INTO applications
+                   (application_no, applicant_name, mobile, dob, gender, marital_status,
+                    husband_name, husband_employer, village, block, bank_account, ifsc,
+                    doc_path, status, submitted_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s)
+                   RETURNING id""",
+                (app_no, cleaned["applicant_name"], mobile, cleaned["dob"], cleaned.get("gender") or "",
+                 cleaned.get("marital_status") or "", cleaned.get("husband_name") or "",
+                 cleaned.get("husband_employer") or "", cleaned["village"], cleaned["block"],
+                 cleaned["bank_account"], cleaned["ifsc"], cleaned["doc_path"], sub_time))
+            new_id = cur.fetchone()[0]
+            cur.execute("RELEASE SAVEPOINT create_app_savepoint")
+            break
+        except (psycopg2.IntegrityError, psycopg2.DatabaseError) as e:
+            cur.execute("ROLLBACK TO SAVEPOINT create_app_savepoint")
+            is_unique = (
+                getattr(e, "pgcode", None) == "23505" or
+                "unique constraint" in str(e).lower() or
+                "duplicate key" in str(e).lower()
+            )
+            is_app_no = "application_no" in str(e).lower() or "applications_application_no" in str(e).lower()
+            if is_unique and is_app_no:
+                last_err = e
+                if attempt == max_retries - 1:
+                    raise RuntimeError(f"Exhausted {max_retries} retries on application_no collision: {e}")
+                continue
+            # Re-raise generic database errors or other integrity violations immediately
+            raise
+    else:
+        raise RuntimeError(f"Exhausted {max_retries} retries generating unique application_no: {last_err}")
 
     # status portal account; password is DOB as DDMMYYYY per dept. circular
     portal_pass = cleaned["dob"].strftime("%d%m%Y")
@@ -214,6 +247,27 @@ def create_application(cur, mobile, cleaned):
     return new_id, app_no
 
 
+def sanitize_filename(filename, fallback="document.jpg"):
+    """Strip directory traversal components and unsafe characters from uploaded filenames."""
+    bn = os.path.basename((filename or "").replace("\\", "/"))
+    clean = re.sub(r"[^a-zA-Z0-9._-]", "_", bn).strip("._")
+    if not clean:
+        clean = fallback
+    return clean[:100]
+
+
+def is_safe_upload_path(base_dir, candidate_path):
+    """Validate that candidate_path is safely contained within base_dir using os.path.commonpath().
+    Rejects sibling paths sharing textual prefix, path traversal escapes, and handles ValueError safely.
+    """
+    try:
+        resolved_base = os.path.abspath(base_dir)
+        resolved_candidate = os.path.abspath(candidate_path)
+        return os.path.commonpath([resolved_base, resolved_candidate]) == resolved_base
+    except (ValueError, TypeError):
+        return False
+
+
 def verify_file_magic(content, filename):
     fn = (filename or "").lower()
     ext = fn.rsplit(".", 1)[-1] if "." in fn else ""
@@ -221,16 +275,41 @@ def verify_file_magic(content, filename):
         return False, "Please upload a JPG, PNG or PDF file."
     if len(content) > 5 * 1024 * 1024:
         return False, "File is larger than 5 MB. Please upload a smaller file."
+    if len(content) < 30:
+        return False, "Uploaded file is too small or corrupted."
 
+    # Detect actual file signature
+    detected = None
+    if content.startswith(b"%PDF-"):
+        detected = "pdf"
+    elif content.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected = "png"
+    elif content.startswith(b"\xff\xd8"):
+        detected = "jpeg"
+
+    if detected is None:
+        return False, "Uploaded file content is not a recognized JPG, PNG or PDF."
+
+    # Disallow extension disguise
+    if ext == "pdf" and detected != "pdf":
+        return False, "Uploaded file content is not a valid PDF (extension mismatch)."
+    elif ext in ("jpg", "jpeg") and detected != "jpeg":
+        return False, "Uploaded file content is not a valid JPEG image (extension mismatch)."
+    elif ext == "png" and detected != "png":
+        return False, "Uploaded file content is not a valid PNG image (extension mismatch)."
+
+    # Verify integrity and reject truncated data
     if ext == "pdf":
-        if not content.startswith(b"%PDF-"):
-            return False, "Uploaded file content is not a valid PDF."
+        if b"%%EOF" not in content[-1024:]:
+            return False, "Uploaded PDF file is truncated or incomplete."
     elif ext in ("jpg", "jpeg"):
-        if not (content.startswith(b"\xff\xd8\xff") or b"JFIF" in content[:20] or b"Exif" in content[:20]):
-            return False, "Uploaded file content is not a valid JPEG image."
+        stripped = content.rstrip(b"\r\n\x00 ")
+        if not stripped.endswith(b"\xff\xd9"):
+            return False, "Uploaded JPEG image is truncated or incomplete."
     elif ext == "png":
-        if not content.startswith(b"\x89PNG\r\n\x1a\n"):
-            return False, "Uploaded file content is not a valid PNG image."
+        if b"IEND" not in content:
+            return False, "Uploaded PNG image is truncated or incomplete."
+
     return True, ""
 
 
@@ -504,7 +583,7 @@ def upload_mcp():
         return redirect(url_for("index"))
 
     conn = get_db(); cur = conn.cursor()
-    cur.execute("SELECT mobile, used_at FROM upload_tokens WHERE token = %s", (token.strip(),))
+    cur.execute("SELECT mobile, used_at, created_at FROM upload_tokens WHERE token = %s", (token.strip(),))
     row = cur.fetchone()
     if not row:
         cur.close(); conn.close()
@@ -514,6 +593,10 @@ def upload_mcp():
         cur.close(); conn.close()
         flash("This upload link has already been used.")
         return redirect(url_for("index"))
+    if row[2] is not None and (now_ist() - row[2]).total_seconds() > 900:
+        cur.close(); conn.close()
+        flash("This upload link has expired.")
+        return redirect(url_for("index"))
 
     mobile = row[0]
     if request.method == "POST":
@@ -522,16 +605,18 @@ def upload_mcp():
             flash("Please choose a file to upload.")
             return render_template("upload_mcp.html", token=token, mobile=mobile)
         content = f.read()
-        safe_name = sanitize(f.filename)
+        safe_name = sanitize_filename(f.filename)
         valid_magic, magic_err = verify_file_magic(content, safe_name)
         if not valid_magic:
             flash(magic_err)
             return render_template("upload_mcp.html", token=token, mobile=mobile)
 
         os.makedirs(UPLOAD_DIR, exist_ok=True)
-        import secrets
         saved_filename = f"{mobile}_mcp_{secrets.token_hex(4)}_{safe_name}"
-        full_path = os.path.join(UPLOAD_DIR, saved_filename)
+        full_path = os.path.abspath(os.path.join(UPLOAD_DIR, saved_filename))
+        if not is_safe_upload_path(UPLOAD_DIR, full_path):
+            flash("Invalid filename path.")
+            return render_template("upload_mcp.html", token=token, mobile=mobile)
         with open(full_path, "wb") as out:
             out.write(content)
 
@@ -581,16 +666,18 @@ def upload():
         if f is None or f.filename == "":
             flash("Please choose a file to upload (JPG, PNG or PDF, up to 5 MB).")
             return render_template("upload.html")
-        filename = f.filename.lower()
         content = f.read()
-        if not filename.rsplit(".", 1)[-1] in ("pdf", "jpg", "jpeg", "png"):
-            flash("Please upload a JPG, PNG or PDF file.")
-            return render_template("upload.html")
-        if len(content) > 5 * 1024 * 1024:
-            flash("File is larger than 5 MB. Please upload a smaller file.")
+        safe_name = sanitize_filename(f.filename)
+        valid, msg = verify_file_magic(content, safe_name)
+        if not valid:
+            flash(msg)
             return render_template("upload.html")
         os.makedirs(UPLOAD_DIR, exist_ok=True)
-        path = os.path.join(UPLOAD_DIR, "%s_%s" % (session["verified_mobile"], filename))
+        filename = "%s_%s" % (session["verified_mobile"], safe_name)
+        path = os.path.abspath(os.path.join(UPLOAD_DIR, filename))
+        if not is_safe_upload_path(UPLOAD_DIR, path):
+            flash("Invalid filename path.")
+            return render_template("upload.html")
         with open(path, "wb") as out:
             out.write(content)
         session["doc_path"] = path
@@ -887,6 +974,10 @@ def admin_view(app_id):
     if not row:
         cur.close(); conn.close()
         abort(404)
+    officer_block = session.get("officer_block")
+    if officer_block and row[7] != officer_block:
+        cur.close(); conn.close()
+        abort(403)
     cur.execute("SELECT at, action, actor, note FROM audit_log "
                 "WHERE application_id = %s ORDER BY at ASC", (app_id,))
     audit = cur.fetchall()
@@ -898,6 +989,15 @@ def _admin_decide(app_id, new_status, reason_code="", note=""):
     """Approve/reject a PENDING application, recording who decided and when."""
     if not session.get("admin"):
         abort(403)
+    officer_block = session.get("officer_block")
+    if officer_block:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT block FROM applications WHERE id = %s", (app_id,))
+        row = cur.fetchone()
+        cur.close(); conn.close()
+        if not row or row[0] != officer_block:
+            abort(403)
     actor = session.get("admin_user", ADMIN_USERNAME)
     success, msg = decide_application(app_id, new_status, reason_code=reason_code, reason_text=note, actor=actor, channel="web")
     flash(msg)
@@ -922,27 +1022,30 @@ app.register_blueprint(_oauth_blueprint)
 app.register_blueprint(_mcp_blueprint)
 
 
+
+def get_eval_db():
+    """Connect only to the isolated evaluation database."""
+    return psycopg2.connect(
+        host=config.get("database", "host"),
+        port=config.get("database", "port"),
+        dbname="sewasetu_eval",
+        user=config.get("database", "user"),
+        password=config.get("database", "password"),
+    )
+
+
+
 @app.route("/eval-dashboard")
 def eval_dashboard():
-    init_db_schema()
-    conn = get_db()
+    conn = get_eval_db()
     cur = conn.cursor()
-
-    cur.execute("SELECT count(*) FROM eval_runs")
-    if cur.fetchone()[0] == 0:
+    try:
+        cur.execute("SELECT run_id, persona_id, category, status, transcript, db_checks, error_msg, executed_at FROM eval_runs ORDER BY executed_at DESC")
+        rows = cur.fetchall()
+    except Exception:
+        rows = []
+    finally:
         cur.close(); conn.close()
-        try:
-            sys.path.insert(0, os.path.join(BASE_DIR, "..", "evals"))
-            import eval_harness
-            eval_harness.run_evals()
-        except Exception as e:
-            app.logger.warning("eval_harness trigger failed: %s" % e)
-        conn = get_db()
-        cur = conn.cursor()
-
-    cur.execute("SELECT run_id, persona_id, category, status, transcript, db_checks, error_msg, executed_at FROM eval_runs ORDER BY executed_at DESC")
-    rows = cur.fetchall()
-    cur.close(); conn.close()
 
 
     runs = []
