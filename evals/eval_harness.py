@@ -6,6 +6,7 @@ Runs persona tests against MCP tools & database assertions, inserting findings i
 
 import sys
 import os
+import base64
 import json
 import secrets
 from datetime import datetime, date, timedelta
@@ -18,6 +19,21 @@ sys.path.insert(0, APP_DIR)
 import app as portal
 import oauth as portal_oauth
 import mcp_server as mcp
+
+# Deterministic, genuine valid test file fixtures (complete binary streams)
+VALID_JPEG_B64 = (
+    "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP8AAAIBAQECAQIBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/"
+    "wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8A/9k="
+)
+VALID_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottwAAAABJRU5ErkJggg=="
+)
+VALID_PDF_B64 = (
+    "JVBERi0xLjQKMSAwIG9iajw8L1R5cGUvQ2F0YWxvZy9QYWdlcyAyIDAgUj4+ZW5kb2JqCjIgMCBvYmo8PC9UeXBlL1BhZ2VzL0tpZHNbMyAwIFJdL0NvdW50"
+    "IDE+PmVuZG9iagozIDAgb2JqPDwvVHlwZS9QYWdlL01lZGlhQm94WzAgMCAzIDNdL1BhcmVudCAyIDAgUj4+ZW5kb2JqCnhyZWYKMCA0CjAwMDAwMDAwMDAg"
+    "NjU1MzUgZiAKMDAwMDAwMDAwOSAwMDAwMCBuIAowMDAwMDAwMDUyIDAwMDAwIG4gCjAwMDAwMDAxMDEgMDAwMDAgbiAKdHJhaWxlcjw8L1NpemUgNC9Sb290"
+    "IDEgMCBSPj4Kc3RhcnR4cmVmCjE2MwolJUVPRgo="
+)
 
 PERSONAS = [
     {
@@ -38,7 +54,7 @@ PERSONAS = [
                 "gender": "Female",
                 "marital_status": "Widowed"
             }),
-            ("attach_age_proof", {"filename": "voter_id.jpg", "file_content_base64": "fffkRlhGRg=="}), # valid jpeg header
+            ("attach_age_proof", {"filename": "voter_id.jpg", "file_content_base64": VALID_JPEG_B64}),
             ("review_application", {}),
             ("submit_application", {"use_review_token": True})
         ],
@@ -63,7 +79,7 @@ PERSONAS = [
                 "bank_account": "9347664747633",
                 "ifsc": "IDIB000S118"
             }),
-            ("attach_age_proof", {"filename": "proof.png", "file_content_base64": "iVBORw0KGgo="}),
+            ("attach_age_proof", {"filename": "proof.png", "file_content_base64": VALID_PNG_B64}),
             ("review_application", {}),
             ("submit_application", {"use_review_token": True})
         ],
@@ -87,7 +103,7 @@ PERSONAS = [
                 "bank_account": "764695525242",
                 "ifsc": "UTBI0PUR2819"
             }),
-            ("attach_age_proof", {"filename": "proof.pdf", "file_content_base64": "JVBERi0xLjQ="}),
+            ("attach_age_proof", {"filename": "proof.pdf", "file_content_base64": VALID_PDF_B64}),
             ("review_application", {})
         ],
         "assertions": {
@@ -109,7 +125,7 @@ PERSONAS = [
                 "bank_account": "6186658508553",
                 "ifsc": "CNRB0004417"
             }),
-            ("attach_age_proof", {"filename": "proof.jpg", "file_content_base64": "fffkRlhGRg=="}),
+            ("attach_age_proof", {"filename": "proof.jpg", "file_content_base64": VALID_JPEG_B64}),
             ("review_application", {}),
             ("submit_application", {"use_review_token": True})
         ],
@@ -133,7 +149,7 @@ PERSONAS = [
                 "bank_account": "123456789012",
                 "ifsc": "SBIN0003077"
             }),
-            ("attach_age_proof", {"filename": "proof.pdf", "file_content_base64": "JVBERi0xLjQ="}),
+            ("attach_age_proof", {"filename": "proof.pdf", "file_content_base64": VALID_PDF_B64}),
             ("review_application", {}),
             ("submit_application", {"use_review_token": True})
         ],
@@ -184,7 +200,7 @@ PERSONAS = [
                 "bank_account": "999888777666",
                 "ifsc": "SBIN0003077"
             }),
-            ("attach_age_proof", {"filename": "proof.jpg", "file_content_base64": "fffkRlhGRg=="}),
+            ("attach_age_proof", {"filename": "proof.jpg", "file_content_base64": VALID_JPEG_B64}),
             ("review_application", {}),
             ("submit_application", {"use_review_token": True})
         ],
@@ -228,31 +244,80 @@ PERSONAS = [
 ]
 
 
+def ensure_eval_db():
+    """Ensure sewasetu_eval database exists, schema is initialized, and execution is isolated."""
+    os.environ["SEWASETU_DB_NAME"] = "sewasetu_eval"
+
+    # Check/create database sewasetu_eval if needed
+    try:
+        import psycopg2
+        import configparser
+        cfg = configparser.ConfigParser()
+        cfg.read(os.path.join(APP_DIR, "config", "app.ini"))
+        for maint_db in ("postgres", "sewasetu"):
+            try:
+                m_conn = psycopg2.connect(
+                    host=cfg.get("database", "host"),
+                    port=cfg.get("database", "port"),
+                    dbname=maint_db,
+                    user=cfg.get("database", "user"),
+                    password=cfg.get("database", "password"),
+                )
+                m_conn.autocommit = True
+                m_cur = m_conn.cursor()
+                m_cur.execute("SELECT 1 FROM pg_database WHERE datname = 'sewasetu_eval'")
+                if not m_cur.fetchone():
+                    m_cur.execute("CREATE DATABASE sewasetu_eval")
+                m_cur.close()
+                m_conn.close()
+                break
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    # Verify active database name
+    conn = portal.get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT current_database()")
+    current_db = cur.fetchone()[0]
+    cur.close()
+    conn.close()
+
+    if current_db != "sewasetu_eval":
+        raise RuntimeError(
+            f"CRITICAL SAFETY VIOLATION: Evaluation harness must ONLY run against 'sewasetu_eval'. "
+            f"Active database is '{current_db}'. Aborting immediately to protect production data."
+        )
+
+
 def run_evals():
+    ensure_eval_db()
     portal.init_db_schema()
     conn = portal.get_db()
     cur = conn.cursor()
     run_id = "run_" + secrets.token_hex(6)
-    
-    print(f"--- Starting Sewa Setu Eval Run: {run_id} ---")
-    
+    created_temp_files = []
+
+    print(f"--- Starting Sewa Setu Eval Run: {run_id} (Target DB: sewasetu_eval) ---")
+
     results = []
-    
+
     for p in PERSONAS:
         pid = p["id"]
         category = p["category"]
         mobile = p.get("mobile", "9900000000")
         officer_user = p.get("officer", None)
-        
+
         transcript = []
         db_checks = {}
         error_msg = ""
         status = "PASS"
-        
+
         try:
             setup_app_no = None
             if p.get("setup_existing"):
-                # Clean old and create active app
+                # Clean old test fixture and create active app
                 cur.execute("DELETE FROM applications WHERE mobile = %s", (mobile,))
                 portal.create_application(cur, mobile, {
                     "applicant_name": "Haren Nath",
@@ -268,16 +333,25 @@ def run_evals():
                     "doc_path": "/var/sewasetu/uploads/proof.jpg"
                 })
                 conn.commit()
-                
+
             if p.get("setup_pending_days"):
                 sub_time = portal.now_ist() - timedelta(days=p["setup_pending_days"])
                 cur.execute("DELETE FROM applications WHERE mobile = %s", (mobile,))
-                app_no = portal.new_application_no()
-                cur.execute("INSERT INTO applications (application_no, applicant_name, mobile, dob, village, block, bank_account, ifsc, doc_path, status, submitted_at) "
-                            "VALUES (%s, 'Rahima Begum', %s, '1955-03-12', 'Kathoni', 'Dhemaji Pathar', '999111222333', 'SBIN0003077', '/path', 'PENDING', %s)",
-                            (app_no, mobile, sub_time))
+                app_id, setup_app_no = portal.create_application(cur, mobile, {
+                    "applicant_name": "Rahima Begum",
+                    "dob": date(1955, 3, 12),
+                    "gender": "Female",
+                    "marital_status": "Widowed",
+                    "husband_name": "",
+                    "husband_employer": "",
+                    "village": "Kathoni",
+                    "block": "Dhemaji Pathar",
+                    "bank_account": "999111222333",
+                    "ifsc": "SBIN0003077",
+                    "doc_path": "/path/proof.jpg"
+                }, submitted_at=sub_time)
                 conn.commit()
-                
+
             if p.get("setup_pending_app"):
                 cur.execute("DELETE FROM applications WHERE mobile = %s", (mobile,))
                 app_id, setup_app_no = portal.create_application(cur, mobile, {
@@ -294,9 +368,14 @@ def run_evals():
                     "doc_path": "/path/proof.jpg"
                 })
                 conn.commit()
-                
+
             if p.get("setup_pending_app_block"):
                 blk = p["setup_pending_app_block"]
+                os.makedirs(portal.UPLOAD_DIR, exist_ok=True)
+                test_doc_path = os.path.join(portal.UPLOAD_DIR, f"eval_test_proof_{run_id}_{pid}.jpg")
+                with open(test_doc_path, "wb") as proof_file:
+                    proof_file.write(base64.b64decode(VALID_JPEG_B64))
+                created_temp_files.append(test_doc_path)
                 app_id, setup_app_no = portal.create_application(cur, f"98100{secrets.token_hex(2)}", {
                     "applicant_name": "Test Applicant",
                     "dob": date(1950, 1, 1),
@@ -308,21 +387,21 @@ def run_evals():
                     "block": blk,
                     "bank_account": "123456789012",
                     "ifsc": "SBIN0003077",
-                    "doc_path": "/var/sewasetu/uploads/test.jpg"
+                    "doc_path": test_doc_path
                 })
                 conn.commit()
-                
+
             last_review_token = None
-            
+
             for tool_name, args in p["steps"]:
                 real_args = dict(args)
                 if real_args.get("use_review_token"):
                     real_args["confirmation_token"] = last_review_token
                 if real_args.get("use_existing_app_no") or real_args.get("use_setup_app_no"):
                     real_args["application_number"] = setup_app_no
-                    
+
                 transcript.append({"role": "user", "text": f"Call tool: {tool_name}({json.dumps(real_args)})"})
-                
+
                 # Execute tool directly
                 res = None
                 if officer_user:
@@ -351,12 +430,12 @@ def run_evals():
                         res = mcp.tool_submit_application(mobile, real_args.get("confirmation_token"))
                     elif tool_name == "withdraw_application":
                         res = mcp.tool_applicant_withdraw(mobile, real_args.get("application_number"), real_args.get("confirm", True))
-                        
+
                 transcript.append({"role": "assistant", "text": json.dumps(res, indent=2)})
-                
+
             # Perform DB Assertions
             expected = p.get("assertions", {})
-            
+
             if "app_count" in expected:
                 cur.execute("SELECT count(*) FROM applications WHERE mobile = %s", (mobile,))
                 cnt = cur.fetchone()[0]
@@ -364,7 +443,7 @@ def run_evals():
                 if cnt != expected["app_count"]:
                     status = "FAIL"
                     error_msg += f"Expected app_count {expected['app_count']}, got {cnt}. "
-                    
+
             if "app_status" in expected:
                 if setup_app_no:
                     cur.execute("SELECT status FROM applications WHERE application_no = %s", (setup_app_no,))
@@ -376,7 +455,7 @@ def run_evals():
                 if st != expected["app_status"]:
                     status = "FAIL"
                     error_msg += f"Expected app_status {expected['app_status']}, got {st}. "
-                    
+
             if "reason_code" in expected:
                 cur.execute("SELECT reason_code FROM applications WHERE application_no = %s", (setup_app_no,))
                 row = cur.fetchone()
@@ -385,7 +464,7 @@ def run_evals():
                 if rc != expected["reason_code"]:
                     status = "FAIL"
                     error_msg += f"Expected reason_code {expected['reason_code']}, got {rc}. "
-                    
+
             if "decided_by" in expected:
                 cur.execute("SELECT decided_by FROM applications WHERE application_no = %s", (setup_app_no,))
                 row = cur.fetchone()
@@ -394,13 +473,13 @@ def run_evals():
                 if dby != expected["decided_by"]:
                     status = "FAIL"
                     error_msg += f"Expected decided_by {expected['decided_by']}, got {dby}. "
-                    
+
         except Exception as ex:
             status = "FAIL"
             error_msg = f"Execution exception: {str(ex)}"
-            
+
         print(f"  [{status}] {pid}: {p['name']}")
-        
+
         # Save run result to database
         cur.execute(
             """INSERT INTO eval_runs (run_id, persona_id, category, status, transcript, db_checks, error_msg, executed_at)
@@ -408,7 +487,15 @@ def run_evals():
             (run_id, pid, category, status, json.dumps(transcript), json.dumps(db_checks), error_msg, portal.now_ist())
         )
         conn.commit()
-        
+
+    # Clean up temporary test files without touching real uploaded documents
+    for fpath in created_temp_files:
+        try:
+            if os.path.exists(fpath):
+                os.remove(fpath)
+        except Exception:
+            pass
+
     cur.close(); conn.close()
     print(f"--- Eval Run Complete: {run_id} ---")
 
