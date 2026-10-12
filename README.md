@@ -73,10 +73,12 @@ Sewa Setu exposes two RFC 9728 protected MCP HTTP endpoints:
    - Client/User verifies OTP and approves consent.
    - Client exchanges authorization code for RS256 Bearer JWT token at `/oauth/token`.
 
-2. **Officer Sign-In (Grader Officer Login Credentials):**
+2. **Officer Sign-In (Grader / Local Demo Credentials):**
+   > [!NOTE]
+   > The usernames and passwords below are seeded local development/grader defaults for local demonstration and evaluation only. In production environments, passwords must be provisioned via strong, unique credentials and environment variables (`ADMIN_PASSWORD`).
    - Client initiates OAuth 2.1 PKCE authorization request to `/oauth/authorize?scope=officer&resource=https://<host>/mcp/officer`.
    - Officer logs in with departmental credentials:
-     - **Superadmin:** Username: `admin` / Password: `${ADMIN_PASSWORD}` (or `admin123`)
+     - **Superadmin:** Username: `admin` / Password: `${ADMIN_PASSWORD}` (or `admin123` in local demo)
      - **Sonari Block Officer:** Username: `officer_sonari` / Password: `officer123`
      - **Rajapara Block Officer:** Username: `officer_rajapara` / Password: `officer123`
      - **Dhemaji Pathar Block Officer:** Username: `officer_dhemaji` / Password: `officer123`
@@ -84,6 +86,16 @@ Sewa Setu exposes two RFC 9728 protected MCP HTTP endpoints:
      - **Namti Block Officer:** Username: `officer_namti` / Password: `officer123`
      - **Khelua Block Officer:** Username: `officer_khelua` / Password: `officer123`
    - Client receives Bearer JWT token with `aud = https://<host>/mcp/officer`.
+
+### Database Schema & Migrations
+
+For new deployments, `app/schema.sql` creates `applications.application_no` with a `UNIQUE` constraint.
+
+For existing deployments, an idempotent migration script is provided:
+```bash
+python app/scripts/migrate_unique_application_no.py
+```
+This script safely checks for existing duplicates in the database without modifying or deleting records. If duplicate application numbers are found, it reports them and halts. If clean, it applies the `uq_applications_application_no` unique constraint.
 
 ### Pilot Block Configuration (`AGENT_BLOCKS`)
 
