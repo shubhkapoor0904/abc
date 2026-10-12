@@ -17,7 +17,9 @@ services:
       - ./seed/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql
 
   app:
-    build: ./app
+    build:
+      context: .
+      dockerfile: app/Dockerfile
     restart: unless-stopped
     ports:
       - "8000:8000"
@@ -36,7 +38,9 @@ services:
       - applogs:/var/log/sewasetu
 
   scheduler:
-    build: ./app
+    build:
+      context: .
+      dockerfile: app/Dockerfile
     restart: unless-stopped
     command: ["sh", "-c", "until python /app/scripts/deemed_approval.py; do sleep 5; done; exec cron -f"]
     depends_on:

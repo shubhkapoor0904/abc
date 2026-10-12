@@ -12,10 +12,13 @@ ENV/
 # Local environments & secrets
 .env
 .env.local
+.env.*
 
-# Node / frontend dependencies
+# Node / frontend dependencies & local npm artifacts
 node_modules/
 npm-debug.log*
+package.json
+package-lock.json
 
 # Application uploads & runtime logs
 app/uploads/*
@@ -24,8 +27,17 @@ var/sewasetu/uploads/*
 var/log/sewasetu/*
 *.log
 
+# Patch, diff, & review artifacts
+*.diff
+*.patch
+review-*.diff
+
+# Ephemeral prompts & agent session files
+prompt.txt
+
 # IDE & OS artifacts
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+
