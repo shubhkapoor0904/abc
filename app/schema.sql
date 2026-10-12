@@ -4,7 +4,7 @@
 
 CREATE TABLE IF NOT EXISTS applications (
     id              SERIAL PRIMARY KEY,
-    application_no  VARCHAR(20),
+    application_no  VARCHAR(20) UNIQUE,
     applicant_name  VARCHAR(100),
     mobile          VARCHAR(15),
     dob             DATE,
