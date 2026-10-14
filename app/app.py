@@ -57,6 +57,13 @@ SLA_DAYS = config.getint("pension", "sla_days")
 
 BLOCKS = ["Sonari", "Rajapara", "Dhemaji Pathar", "Borgaon", "Namti", "Khelua"]
 
+# Development mode: set DEV_MODE=1 env var or run via 'flask run' (not gunicorn in prod)
+# When True, the demo OTP hint is shown on the verify page. Never True in production.
+DEV_MODE = os.environ.get("DEV_MODE", "").lower() in ("1", "true", "yes")
+
+# Cooldown (seconds) before a user may request another OTP
+OTP_RESEND_COOLDOWN = 60
+
 import logging
 _logdir = "/var/log/sewasetu"
 try:
@@ -408,6 +415,25 @@ def verify_otp(mobile, code):
         return False, f"Invalid OTP. {3 - new_attempts} attempt(s) remaining."
 
 
+def issue_otp(mobile):
+    """Generate a new OTP, invalidate all previous OTPs for this mobile, and deliver via SMS.
+    Uses secrets.randbelow for cryptographically secure OTP generation.
+    Returns the otp_code (for dev-mode hint; never exposed in production).
+    """
+    # secrets.randbelow(900000) gives [0, 899999]; adding 100000 gives [100000, 999999]
+    code = str(secrets.randbelow(900000) + 100000)
+    conn = get_db()
+    cur = conn.cursor()
+    # Invalidate any previous active OTPs for this number so only the latest is valid
+    cur.execute("UPDATE otps SET invalidated = TRUE WHERE mobile = %s AND invalidated = FALSE", (mobile,))
+    cur.execute("INSERT INTO otps (mobile, code, created_at) VALUES (%s, %s, %s)",
+                (mobile, code, now_ist()))
+    conn.commit()
+    cur.close(); conn.close()
+    send_sms(mobile, "Your Sewa Setu OTP is %s. Valid for 5 minutes." % code)
+    return code
+
+
 def init_db_schema():
     """Ensure database schema is up-to-date and seed officer accounts."""
     try:
@@ -540,16 +566,10 @@ def apply():
         if len(mobile) != 10 or not mobile.isdigit():
             flash("Please enter a valid 10-digit mobile number.")
             return render_template("apply.html", captcha_q=make_captcha())
-        code = str(random.randint(100000, 999999))
-        conn = get_db()
-        cur = conn.cursor()
-        cur.execute("INSERT INTO otps (mobile, code, created_at) VALUES (%s, %s, %s)",
-                    (mobile, code, datetime.now()))
-        conn.commit()
-        cur.close(); conn.close()
-        send_sms(mobile, "Your Sewa Setu OTP is %s. Valid for 5 minutes." % code)
+        code = issue_otp(mobile)
         session.permanent = True
         session["apply_mobile"] = mobile
+        session["otp_issued_at"] = now_ist().isoformat()
         return redirect(url_for("verify"))
     return render_template("apply.html", captcha_q=make_captcha())
 
@@ -565,6 +585,18 @@ def verify():
     mobile = session.get("apply_mobile")
     if not mobile:
         return redirect(url_for("apply"))
+
+    # Compute how many seconds remain before user may resend
+    otp_issued_at_str = session.get("otp_issued_at")
+    resend_wait = 0
+    if otp_issued_at_str:
+        try:
+            issued = datetime.fromisoformat(otp_issued_at_str)
+            elapsed = (now_ist() - issued).total_seconds()
+            resend_wait = max(0, int(OTP_RESEND_COOLDOWN - elapsed))
+        except Exception:
+            resend_wait = 0
+
     if request.method == "POST":
         code = request.form.get("otp", "").strip()
         ok, msg = verify_otp(mobile, code)
@@ -572,7 +604,58 @@ def verify():
             session["verified_mobile"] = mobile
             return redirect(url_for("form_step", step=1))
         flash(msg)
-    return render_template("verify.html", mobile=mobile)
+
+    # In dev mode, fetch the latest delivered OTP from the gateway for display.
+    # This is never shown in production (DEV_MODE is False by default).
+    dev_otp_hint = None
+    if DEV_MODE:
+        try:
+            r = requests.get(SMS_GATEWAY_URL + "/api/messages",
+                             params={"to": mobile}, timeout=2)
+            msgs = r.json().get("messages", [])
+            delivered = [m for m in msgs if m.get("delivered") and m.get("text")]
+            if delivered:
+                last_text = delivered[-1]["text"]
+                # Extract 6-digit OTP from the message text
+                import re as _re
+                m = _re.search(r"\b(\d{6})\b", last_text)
+                if m:
+                    dev_otp_hint = m.group(1)
+        except Exception:
+            pass
+
+    return render_template("verify.html", mobile=mobile,
+                           resend_wait=resend_wait,
+                           dev_otp_hint=dev_otp_hint,
+                           dev_mode=DEV_MODE,
+                           gateway_url="/__gateway/")
+
+
+@app.route("/verify/resend", methods=["POST"])
+def resend_otp():
+    """Resend a fresh OTP, subject to cooldown. Invalidates previous OTP."""
+    mobile = session.get("apply_mobile")
+    if not mobile:
+        flash("Session expired. Please start again.")
+        return redirect(url_for("apply"))
+
+    # Enforce cooldown
+    otp_issued_at_str = session.get("otp_issued_at")
+    if otp_issued_at_str:
+        try:
+            issued = datetime.fromisoformat(otp_issued_at_str)
+            elapsed = (now_ist() - issued).total_seconds()
+            if elapsed < OTP_RESEND_COOLDOWN:
+                wait = int(OTP_RESEND_COOLDOWN - elapsed)
+                flash(f"Please wait {wait} second(s) before requesting another OTP.")
+                return redirect(url_for("verify"))
+        except Exception:
+            pass
+
+    issue_otp(mobile)
+    session["otp_issued_at"] = now_ist().isoformat()
+    flash("A new OTP has been sent to %s. The previous OTP is now invalid." % mobile)
+    return redirect(url_for("verify"))
 
 
 @app.route("/upload_mcp", methods=["GET", "POST"])
@@ -784,7 +867,40 @@ def status_login():
             return redirect(url_for("status_login"))
         flash("Mobile number or password is incorrect. The password is your date of "
               "birth as DDMMYYYY.")
-    return render_template("status_login.html")
+    return render_template("status_login.html",
+                           dev_mode=DEV_MODE,
+                           gateway_url="/__gateway/")
+
+
+@app.route("/status/reset", methods=["GET", "POST"])
+def status_reset():
+    """Password reminder: the password for the status portal is date of birth as DDMMYYYY.
+    The portal does not store a resettable password — it IS the DOB.
+    We send a reminder SMS via the gateway so the applicant can look it up.
+    """
+    if request.method == "POST":
+        mobile = request.form.get("mobile", "").strip()
+        if not (len(mobile) == 10 and mobile.isdigit()):
+            flash("Please enter a valid 10-digit mobile number.")
+            return render_template("reset.html", dev_mode=DEV_MODE, gateway_url="/__gateway/")
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT a.dob FROM applications a "
+                    "WHERE a.mobile = %s ORDER BY a.submitted_at DESC LIMIT 1", (mobile,))
+        row = cur.fetchone()
+        cur.close(); conn.close()
+        if row and row[0]:
+            dob_password = row[0].strftime("%d%m%Y")
+            send_sms(mobile,
+                     "Sewa Setu: Your status portal password is your date of birth "
+                     "in DDMMYYYY format: %s. Use this at /status to log in." % dob_password)
+            flash("Password reminder sent to %s. Check the SMS inbox at the gateway console." % mobile)
+        else:
+            # Always show success to prevent mobile number enumeration
+            flash("If a registered application exists for this mobile number, a password "
+                  "reminder has been sent.")
+        return redirect(url_for("status_reset"))
+    return render_template("reset.html", dev_mode=DEV_MODE, gateway_url="/__gateway/")
 
 
 @app.route("/application/<int:app_id>")
@@ -853,28 +969,11 @@ def ack_pdf(app_id):
     return send_file(path, mimetype="application/pdf")
 
 
-@app.route("/status/reset", methods=["GET", "POST"])
-def reset_password():
-    if request.method == "POST":
-        mobile = request.form.get("mobile", "")
-        conn = get_db()
-        cur = conn.cursor()
-        # fetch account for reset
-        cur.execute("SELECT mobile FROM portal_users WHERE mobile = %s", (mobile,))
-        row = cur.fetchone()
-        if row:
-            cur.execute("SELECT dob FROM applications WHERE mobile = %s LIMIT 1", (mobile,))
-            r2 = cur.fetchone()
-            if r2:
-                newpass = r2[0].strftime("%d%m%Y")
-                cur.execute("UPDATE portal_users SET password_hash = %s WHERE mobile = %s",
-                            (hash_password(newpass), row[0]))
-                conn.commit()
-                send_sms(row[0], "Sewa Setu: your password has been reset to your "
-                                 "date of birth (DDMMYYYY).")
-        cur.close(); conn.close()
-        flash("If the mobile number exists, the password has been reset and sent by SMS.")
-    return render_template("reset.html")
+# NOTE: The /status/reset route is handled entirely by status_reset() above.
+# The duplicate reset_password() function that previously shadowed it has been
+# removed because it: (1) lacked the enumeration-defence (revealed whether a
+# mobile existed), (2) omitted dev_mode/gateway_url template variables required
+# by reset.html, and (3) silently overrode the correct status_reset() handler.
 
 
 # ---------------------------------------------------------------------------

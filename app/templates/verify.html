@@ -2,10 +2,69 @@
 {% block content %}
 <div class="steps"><b>Step 1 of 6:</b> Mobile Verification</div>
 <h2>Enter OTP</h2>
-<p class="note">An OTP has been sent to {{ mobile }}.</p>
-<form method="post">
-  <label>OTP</label>
-  <input type="text" name="otp" maxlength="6" style="max-width:160px">
+
+<p class="note">An OTP has been sent to <strong>{{ mobile }}</strong>. It is valid for 5 minutes.</p>
+
+{% if dev_mode and dev_otp_hint %}
+<div style="background:#e8f5e9;border:1px solid #66bb6a;color:#1b5e20;padding:12px 16px;margin:14px 0;border-radius:3px">
+  <strong>🛠 Developer Mode — OTP Hint:</strong>
+  The current OTP for <strong>{{ mobile }}</strong> is <strong style="font-size:18px;letter-spacing:3px">{{ dev_otp_hint }}</strong>.
+  <br><span style="font-size:12px">You can also read all sent SMS messages in the
+  <a href="{{ gateway_url }}" target="_blank">SMS gateway console</a>.</span>
+</div>
+{% elif dev_mode %}
+<div style="background:#fff8e1;border:1px solid #ffa726;color:#6d4c00;padding:10px 14px;margin:14px 0;border-radius:3px">
+  <strong>🛠 Developer Mode:</strong>
+  OTP not yet delivered. Check the
+  <a href="{{ gateway_url }}" target="_blank">SMS gateway console</a>
+  (auto-refreshes every 5 s).
+</div>
+{% endif %}
+
+<form method="post" id="otpForm">
+  <label for="otp">One-Time Password (OTP)</label>
+  <input id="otp" type="text" name="otp" maxlength="6" autocomplete="one-time-code"
+         inputmode="numeric" pattern="[0-9]{6}" placeholder="6-digit OTP"
+         style="max-width:180px;letter-spacing:4px;font-size:18px" autofocus>
   <p><button class="btn" type="submit">Verify</button></p>
 </form>
+
+<hr style="margin:24px 0;border:none;border-top:1px solid #dde">
+
+<h4 style="margin-bottom:6px">Didn't receive the OTP?</h4>
+<form method="post" action="/verify/resend" id="resendForm">
+  <button id="resendBtn" class="btn"
+          style="background:#e0e0e0;color:#333;font-size:14px;padding:8px 18px"
+          type="submit"
+          {% if resend_wait > 0 %}disabled{% endif %}>
+    {% if resend_wait > 0 %}
+      Resend OTP (<span id="countdown">{{ resend_wait }}</span>s)
+    {% else %}
+      Resend OTP
+    {% endif %}
+  </button>
+</form>
+<p class="note" style="margin-top:8px">
+  Resending will invalidate your previous OTP. You may resend once every 60 seconds.
+</p>
+
+{% if resend_wait > 0 %}
+<script>
+(function(){
+  var secs = {{ resend_wait }};
+  var btn  = document.getElementById("resendBtn");
+  var cd   = document.getElementById("countdown");
+  var t = setInterval(function(){
+    secs--;
+    if(secs <= 0){
+      clearInterval(t);
+      btn.disabled = false;
+      btn.textContent = "Resend OTP";
+    } else {
+      cd.textContent = secs;
+    }
+  }, 1000);
+})();
+</script>
+{% endif %}
 {% endblock %}

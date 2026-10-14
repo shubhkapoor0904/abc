@@ -408,6 +408,231 @@ class TestDeemedApprovalIST(unittest.TestCase):
         self.assertIsNone(ist_now.tzinfo)
 
 
+class TestOTPFlow(unittest.TestCase):
+    """Unit tests for OTP issuance, verification, expiry, lockout, and resend cooldown."""
+
+    def _make_row(self, code, age_seconds=10, attempts=0, invalidated=False):
+        """Build a fake OTP DB row (id, code, created_at, attempts, invalidated)."""
+        created_at = portal.now_ist() - timedelta(seconds=age_seconds)
+        return (1, code, created_at, attempts, invalidated)
+
+    # ------------------------------------------------------------------
+    # verify_otp: success path
+    # ------------------------------------------------------------------
+    def test_verify_correct_otp_succeeds(self):
+        with patch.object(portal, "get_db") as mock_get_db:
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_get_db.return_value = mock_conn
+            mock_conn.cursor.return_value = mock_cur
+            mock_cur.fetchone.return_value = self._make_row("123456", age_seconds=30)
+
+            ok, msg = portal.verify_otp("9999999999", "123456")
+            self.assertTrue(ok)
+            self.assertIn("verified", msg.lower())
+
+    # ------------------------------------------------------------------
+    # verify_otp: OTP expired
+    # ------------------------------------------------------------------
+    def test_verify_expired_otp_fails(self):
+        with patch.object(portal, "get_db") as mock_get_db:
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_get_db.return_value = mock_conn
+            mock_conn.cursor.return_value = mock_cur
+            # OTP is 400 seconds old; validity is 300 s
+            mock_cur.fetchone.return_value = self._make_row("123456", age_seconds=400)
+
+            ok, msg = portal.verify_otp("9999999999", "123456")
+            self.assertFalse(ok)
+            self.assertIn("expired", msg.lower())
+
+    # ------------------------------------------------------------------
+    # verify_otp: wrong code, attempt counting
+    # ------------------------------------------------------------------
+    def test_verify_wrong_otp_increments_attempts(self):
+        with patch.object(portal, "get_db") as mock_get_db:
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_get_db.return_value = mock_conn
+            mock_conn.cursor.return_value = mock_cur
+            mock_cur.fetchone.return_value = self._make_row("123456", attempts=0)
+
+            ok, msg = portal.verify_otp("9999999999", "000000")
+            self.assertFalse(ok)
+            # Should report "2 attempt(s) remaining" after the first wrong guess
+            self.assertIn("2 attempt", msg)
+
+    # ------------------------------------------------------------------
+    # verify_otp: lockout after 3 bad attempts
+    # ------------------------------------------------------------------
+    def test_verify_otp_locked_after_three_failures(self):
+        with patch.object(portal, "get_db") as mock_get_db:
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_get_db.return_value = mock_conn
+            mock_conn.cursor.return_value = mock_cur
+            # Simulate already 2 attempts; this is the 3rd (final) wrong guess
+            mock_cur.fetchone.return_value = self._make_row("123456", attempts=2)
+
+            ok, msg = portal.verify_otp("9999999999", "000000")
+            self.assertFalse(ok)
+            self.assertIn("locked", msg.lower())
+            # Verify the UPDATE to invalidate was issued
+            update_calls = [str(c) for c in mock_cur.execute.call_args_list]
+            self.assertTrue(any("UPDATE otps" in c for c in update_calls))
+
+    # ------------------------------------------------------------------
+    # verify_otp: already-invalidated OTP is rejected immediately
+    # ------------------------------------------------------------------
+    def test_verify_already_invalidated_otp_fails(self):
+        with patch.object(portal, "get_db") as mock_get_db:
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_get_db.return_value = mock_conn
+            mock_conn.cursor.return_value = mock_cur
+            mock_cur.fetchone.return_value = self._make_row("123456", invalidated=True)
+
+            ok, msg = portal.verify_otp("9999999999", "123456")
+            self.assertFalse(ok)
+            self.assertIn("locked", msg.lower())
+
+    # ------------------------------------------------------------------
+    # issue_otp: previous OTPs are invalidated on resend
+    # ------------------------------------------------------------------
+    def test_issue_otp_invalidates_previous_otps(self):
+        with patch.object(portal, "get_db") as mock_get_db, \
+             patch.object(portal, "send_sms") as mock_sms:
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_get_db.return_value = mock_conn
+            mock_conn.cursor.return_value = mock_cur
+
+            portal.issue_otp("9999999999")
+
+            # First UPDATE should invalidate previous active OTPs
+            first_call = str(mock_cur.execute.call_args_list[0])
+            self.assertIn("UPDATE otps SET invalidated = TRUE", first_call)
+            # SMS must be sent
+            mock_sms.assert_called_once()
+
+    # ------------------------------------------------------------------
+    # resend_otp route: cooldown is enforced (via Flask test client)
+    # ------------------------------------------------------------------
+    def test_resend_otp_cooldown_enforced(self):
+        """Resend within cooldown window must flash a wait message and not issue a new OTP."""
+        portal.app.config["TESTING"] = True
+        portal.app.config["SECRET_KEY"] = "test-secret"
+        with portal.app.test_client() as client:
+            with client.session_transaction() as sess:
+                sess["apply_mobile"] = "9999999999"
+                # Simulate OTP issued just 10 seconds ago (well within 60 s cooldown)
+                sess["otp_issued_at"] = (portal.now_ist() - timedelta(seconds=10)).isoformat()
+
+            with patch.object(portal, "issue_otp") as mock_issue:
+                response = client.post("/verify/resend", follow_redirects=True)
+                # issue_otp must NOT have been called
+                mock_issue.assert_not_called()
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(b"wait", response.data.lower())
+
+    # ------------------------------------------------------------------
+    # resend_otp route: resend succeeds after cooldown has elapsed
+    # ------------------------------------------------------------------
+    def test_resend_otp_allowed_after_cooldown(self):
+        """Resend after cooldown window has passed must call issue_otp and flash success."""
+        portal.app.config["TESTING"] = True
+        portal.app.config["SECRET_KEY"] = "test-secret"
+        with portal.app.test_client() as client:
+            with client.session_transaction() as sess:
+                sess["apply_mobile"] = "9999999999"
+                # OTP issued 90 seconds ago — past the 60 s cooldown
+                sess["otp_issued_at"] = (portal.now_ist() - timedelta(seconds=90)).isoformat()
+
+            with patch.object(portal, "issue_otp", return_value="654321") as mock_issue:
+                response = client.post("/verify/resend", follow_redirects=True)
+                mock_issue.assert_called_once_with("9999999999")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(b"new otp has been sent", response.data.lower())
+
+
+class TestStatusReset(unittest.TestCase):
+    """Unit tests for the /status/reset password-reminder flow."""
+
+    # ------------------------------------------------------------------
+    # GET renders the form
+    # ------------------------------------------------------------------
+    def test_reset_get_renders_form(self):
+        portal.app.config["TESTING"] = True
+        portal.app.config["SECRET_KEY"] = "test-secret"
+        with portal.app.test_client() as client:
+            with patch.object(portal, "get_db") as mock_get_db:
+                response = client.get("/status/reset")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Reset Password", response.data)
+
+    # ------------------------------------------------------------------
+    # POST with a bad mobile number is rejected
+    # ------------------------------------------------------------------
+    def test_reset_rejects_invalid_mobile(self):
+        portal.app.config["TESTING"] = True
+        portal.app.config["SECRET_KEY"] = "test-secret"
+        with portal.app.test_client() as client:
+            with patch.object(portal, "get_db") as mock_get_db:
+                response = client.post("/status/reset", data={"mobile": "abc"}, follow_redirects=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"valid 10-digit", response.data)
+
+    # ------------------------------------------------------------------
+    # POST with known mobile sends DOB reminder SMS
+    # ------------------------------------------------------------------
+    def test_reset_sends_dob_reminder_sms(self):
+        portal.app.config["TESTING"] = True
+        portal.app.config["SECRET_KEY"] = "test-secret"
+        with portal.app.test_client() as client, \
+             patch.object(portal, "get_db") as mock_get_db, \
+             patch.object(portal, "send_sms") as mock_sms:
+
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_get_db.return_value = mock_conn
+            mock_conn.cursor.return_value = mock_cur
+            # Return a known DOB
+            mock_cur.fetchone.return_value = (date(1950, 8, 15),)
+
+            response = client.post("/status/reset", data={"mobile": "9876543210"}, follow_redirects=True)
+
+        mock_sms.assert_called_once()
+        sms_text = mock_sms.call_args[0][1]
+        # The DDMMYYYY representation of 15-Aug-1950
+        self.assertIn("15081950", sms_text)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"reminder sent", response.data.lower())
+
+    # ------------------------------------------------------------------
+    # POST with unknown mobile still shows a success message (enumeration defence)
+    # ------------------------------------------------------------------
+    def test_reset_unknown_mobile_shows_generic_message(self):
+        portal.app.config["TESTING"] = True
+        portal.app.config["SECRET_KEY"] = "test-secret"
+        with portal.app.test_client() as client, \
+             patch.object(portal, "get_db") as mock_get_db, \
+             patch.object(portal, "send_sms") as mock_sms:
+
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_get_db.return_value = mock_conn
+            mock_conn.cursor.return_value = mock_cur
+            mock_cur.fetchone.return_value = None  # no application found
+
+            response = client.post("/status/reset", data={"mobile": "9000000000"}, follow_redirects=True)
+
+        # No SMS must be sent for unknown numbers
+        mock_sms.assert_not_called()
+        # But the page should show a generic success-like message to avoid enumeration
+        self.assertIn(b"registered application", response.data.lower())
+
+
 def run_tests():
     suite = unittest.TestLoader().loadTestsFromModule(sys.modules[__name__])
     runner = unittest.TextTestRunner(verbosity=2)
@@ -418,3 +643,4 @@ def run_tests():
 if __name__ == "__main__":
     success = run_tests()
     sys.exit(0 if success else 1)
+

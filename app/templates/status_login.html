@@ -1,11 +1,23 @@
 {% extends "base.html" %}
 {% block content %}
 <h2>Application Status Portal</h2>
-<form method="post">
-  <label>Mobile Number</label>
-  <input type="text" name="mobile" maxlength="10">
-  <label>Password</label>
-  <input type="password" name="password">
+
+{% if dev_mode %}
+<div style="background:#e3f2fd;border:1px solid #42a5f5;color:#0d2a4a;padding:12px 16px;margin:0 0 18px;border-radius:3px">
+  <strong>🛠 Developer Mode — Demo Credentials</strong><br>
+  The status portal password is the applicant's <strong>date of birth in DDMMYYYY format</strong>.<br>
+  Example: DOB <em>15 Aug 1950</em> → password <strong>15081950</strong>.<br>
+  Use <a href="/status/reset">Forgot password?</a> to send a reminder SMS, then read it in the
+  <a href="{{ gateway_url }}" target="_blank">SMS gateway console</a>.
+</div>
+{% endif %}
+
+<form method="post" id="statusLoginForm">
+  <label for="portal_mobile">Mobile Number</label>
+  <input id="portal_mobile" type="text" name="mobile" maxlength="10"
+         inputmode="numeric" pattern="[0-9]{10}" placeholder="10-digit mobile">
+  <label for="portal_password">Password (Date of Birth as DDMMYYYY)</label>
+  <input id="portal_password" type="password" name="password" placeholder="e.g. 15081950">
   <p><button class="btn" type="submit">Login</button></p>
 </form>
 <p class="note"><a href="/status/reset">Forgot password?</a></p>
