@@ -1,7 +1,9 @@
+import os
 import re
 from datetime import datetime, date
 
-seed_path = r"d:\sewasetu-ai-handout\sewasetu-ai-handout\seed\seed.sql"
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+seed_path = os.environ.get("SEED_SQL_PATH") or os.path.join(BASE_DIR, "..", "seed", "seed.sql")
 
 VALID_BLOCKS = {"Sonari", "Rajapara", "Dhemaji Pathar", "Borgaon", "Namti", "Khelua"}
 TODAY = date(2026, 10, 7)
