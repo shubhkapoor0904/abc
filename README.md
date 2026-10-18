@@ -4,8 +4,11 @@ Department of Social Welfare, Government of Purvanchal. Maintained in-house.
 
 ## Running
 
-```
-ADMIN_PASSWORD=pick-something docker compose up --build
+```powershell
+$env:POSTGRES_PASSWORD = "choose-a-local-db-password"
+$env:ADMIN_PASSWORD = "choose-a-local-admin-password"
+$env:SECRET_KEY = "choose-a-local-session-key"
+docker compose up --build
 ```
 
 - Portal: http://localhost:8000
@@ -13,22 +16,20 @@ ADMIN_PASSWORD=pick-something docker compose up --build
   password is the applicant's date of birth as DDMMYYYY)
 - Departmental login: http://localhost:8000/admin (user `admin`, password from
   `ADMIN_PASSWORD`)
-- SMS gateway console (simulated telecom): http://localhost:8000/__gateway/ —
+- Local-only SMS gateway console (simulated telecom): http://localhost:8000/__gateway/ —
   OTPs and notifications appear here once "delivered" (1–4 s carrier latency).
   The gateway's inbox is also readable as JSON at
   `/__gateway/api/messages?to=<mobile>`.
-- Database: Postgres, loaded from `seed/seed.sql` on first boot (~100k applications).
+- Local database: Postgres, loaded from `seed/seed.sql` on first boot. This
+  snapshot is not safe for public deployment unless it has been reviewed and
+  replaced with synthetic data.
 
-## Deploying on a server
+## Deploying
 
-Set `PUBLIC_BASE_URL` to the address people will use (for example
-`https://sewasetu.example.in`). It is stamped into sign-in tokens and the discovery documents
-described below, so a wrong value means other applications cannot find the sign-in page. Put
-the portal behind HTTPS; some applications refuse to sign in over plain HTTP.
-
-```
-PUBLIC_BASE_URL=https://sewasetu.example.in ADMIN_PASSWORD=pick-something docker compose up --build -d
-```
+The Render deployment Blueprint, production requirements, and remaining
+account setup steps are documented in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+Do not use the local Compose stack for public hosting: it mounts the local seed
+snapshot and runs the simulated SMS gateway.
 
 ## What the portal does
 
@@ -51,8 +52,8 @@ reject pending ones, and see the audit trail per application.
 
 ```
 app/          Flask application, templates, config, nightly job
-seed/         seed.sql — production data snapshot
-smsgw/        simulated SMS gateway
+seed/         seed.sql — local data snapshot; review before any public deploy
+smsgw/        local-only simulated SMS gateway
 ```
 
 ## MCP Endpoints & Evaluation Dashboard
@@ -62,29 +63,25 @@ Sewa Setu exposes two RFC 9728 protected MCP HTTP endpoints:
 - **Applicant MCP Endpoint:** `https://<host>/mcp/applicant` (Scope: `citizen`)
 - **Officer MCP Endpoint:** `https://<host>/mcp/officer` (Scope: `officer`)
 - **Protected Resource Metadata:** `https://<host>/.well-known/oauth-protected-resource`
-- **Public Evaluation Dashboard:** `http://localhost:8000/eval-dashboard` (or `https://<host>/eval-dashboard`)
+- **Evaluation Dashboard:** `http://localhost:8000/eval-dashboard` (or `https://<host>/eval-dashboard`)
 
 ### How a Client Signs In
 
 1. **Citizen Sign-In:**
    - Client initiates OAuth 2.1 PKCE authorization request to `/oauth/authorize?scope=citizen&resource=https://<host>/mcp/applicant`.
    - Citizen enters 10-digit mobile number on portal login page.
-   - Portal dispatches 6-digit OTP via SMS gateway console (`/__gateway/api/messages?to=<mobile>`).
+   - Portal sends the 6-digit OTP using the configured SMS provider. The
+     simulated gateway is local-development-only and is disabled in production.
    - Client/User verifies OTP and approves consent.
    - Client exchanges authorization code for RS256 Bearer JWT token at `/oauth/token`.
 
 2. **Officer Sign-In (Grader / Local Demo Credentials):**
    > [!NOTE]
-   > The usernames and passwords below are seeded local development/grader defaults for local demonstration and evaluation only. In production environments, passwords must be provisioned via strong, unique credentials and environment variables (`ADMIN_PASSWORD`).
+   > Local/demo officer passwords are development-only. Production accounts
+   > require unique passwords configured through the hosting provider.
    - Client initiates OAuth 2.1 PKCE authorization request to `/oauth/authorize?scope=officer&resource=https://<host>/mcp/officer`.
    - Officer logs in with departmental credentials:
-     - **Superadmin:** Username: `admin` / Password: `${ADMIN_PASSWORD}` (or `admin123` in local demo)
-     - **Sonari Block Officer:** Username: `officer_sonari` / Password: `officer123`
-     - **Rajapara Block Officer:** Username: `officer_rajapara` / Password: `officer123`
-     - **Dhemaji Pathar Block Officer:** Username: `officer_dhemaji` / Password: `officer123`
-     - **Borgaon Block Officer:** Username: `officer_borgaon` / Password: `officer123`
-     - **Namti Block Officer:** Username: `officer_namti` / Password: `officer123`
-     - **Khelua Block Officer:** Username: `officer_khelua` / Password: `officer123`
+     - Superadmin and block-officer accounts are provisioned with deployment secrets; do not share passwords in the repository.
    - Client receives Bearer JWT token with `aud = https://<host>/mcp/officer`.
 
 ### Database Schema & Migrations
@@ -113,4 +110,4 @@ Applicants residing outside these pilot blocks receive a friendly refusal direct
 - **3-Minute Loom Presentation Script:** [/docs/LOOM_SCRIPT.md](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/docs/LOOM_SCRIPT.md)
 - **Changelog & Fixes:** [/CHANGELOG.md](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/CHANGELOG.md)
 - **Evaluation Harness:** [/evals/eval_harness.py](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/evals/eval_harness.py)
-
+- **Deployment preparation:** [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)

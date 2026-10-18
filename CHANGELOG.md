@@ -4,6 +4,15 @@ All notable changes, evaluation findings, and bug fixes for Sewa Setu are docume
 
 ---
 
+### [1.0.1] - 2026-10-16
+
+#### Fixes
+
+- **security fix** `verify_otp()` did not invalidate the OTP after a successful match, allowing replay of the same 6-digit code within its 5-minute validity window. Fixed by issuing `UPDATE otps SET invalidated = TRUE WHERE id = %s` immediately after `secrets.compare_digest()` succeeds. All existing `TestOTPFlow` tests pass; the mock infrastructure handles the additional `execute` and `commit` calls transparently.
+
+---
+
+
 ### [1.0.0] - 2026-10-07
 
 #### Findings & Fixes ("eval found X, so I changed Y")
