@@ -41,3 +41,5 @@ prompt.txt
 .DS_Store
 Thumbs.db
 
+
+evals/eval_harness.py.bak
