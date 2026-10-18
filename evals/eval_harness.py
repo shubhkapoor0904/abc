@@ -41,6 +41,7 @@ PERSONAS = [
         "name": "Sewali Gogoi (Happy Path - Sonari)",
         "category": "Citizen Happy Path",
         "mobile": "9217729489",
+	"unique_mobile": True,
         "steps": [
             ("get_scheme_info", {}),
             ("check_eligibility", {"dob": "12/04/1958", "block": "Sonari"}),
@@ -116,6 +117,7 @@ PERSONAS = [
         "name": "Bhaben Saikia (DOB Discrepancy & Proof Read)",
         "category": "DOB Resolution",
         "mobile": "9812345603",
+	"unique_mobile": True,
         "steps": [
             ("save_details", {
                 "applicant_name": "Bhaben Saikia",
@@ -307,6 +309,9 @@ def run_evals():
         pid = p["id"]
         category = p["category"]
         mobile = p.get("mobile", "9900000000")
+        if p.get("unique_mobile"):
+            mobile = str(secrets.randbelow(9000000000) + 1000000000)
+
         officer_user = p.get("officer", None)
 
         transcript = []

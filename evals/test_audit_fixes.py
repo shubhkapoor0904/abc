@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(BASE_DIR, "evals"))
 import app as portal
 import mcp_server as mcp
 import eval_harness
+import database
 import psycopg2
 import psycopg2.errors
 
@@ -399,6 +400,148 @@ class TestDatabaseIsolation(unittest.TestCase):
             self.assertIn("sewasetu_eval", str(ctx.exception))
 
 
+class TestDeploymentReadiness(unittest.TestCase):
+    def test_eval_database_url_targets_isolated_database(self):
+        with patch.dict(os.environ, {
+            "APP_ENV": "production",
+            "DATABASE_URL": "postgresql://test:test@db/sewasetu",
+        }, clear=True):
+            with patch.object(database.psycopg2, "connect") as mock_connect:
+                database.connect(portal.config, "sewasetu_eval")
+
+        dsn = mock_connect.call_args.args[0]
+        self.assertIn("/sewasetu_eval?", dsn)
+        self.assertIn("sslmode=require", dsn)
+
+    def test_twilio_sender_uses_country_code_and_raises_on_delivery_errors(self):
+        response = MagicMock()
+        response.json.return_value = {"status": "queued"}
+        with patch.dict(os.environ, {
+            "TWILIO_ACCOUNT_SID": "test-account",
+            "TWILIO_AUTH_TOKEN": "test-token",
+            "TWILIO_FROM_NUMBER": "+15005550006",
+        }):
+            with patch.object(portal, "SMS_PROVIDER", "twilio"), \
+                 patch.object(portal.requests, "post", return_value=response) as send:
+                self.assertEqual(
+                    portal.send_sms("9876543210", "Test message"),
+                    {"status": "queued"},
+                )
+
+        response.raise_for_status.assert_called_once()
+        self.assertEqual(send.call_args.kwargs["data"]["To"], "+919876543210")
+
+    def test_simulated_gateway_is_hidden_when_dev_mode_is_off(self):
+        portal.app.config["TESTING"] = True
+        with patch.object(portal, "DEV_MODE", False), \
+             patch.object(portal.requests, "get") as gateway_request:
+            response = portal.app.test_client().get("/__gateway/api/messages")
+
+        self.assertEqual(response.status_code, 404)
+        gateway_request.assert_not_called()
+
+    def test_health_endpoint_checks_database(self):
+        portal.app.config["TESTING"] = True
+        with patch.object(portal, "get_db") as mock_get_db:
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_get_db.return_value = mock_conn
+            mock_conn.cursor.return_value = mock_cur
+
+            response = portal.app.test_client().get("/healthz")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"status": "ok"})
+        mock_cur.execute.assert_called_once_with("SELECT 1")
+
+    def test_mcp_streamable_http_initialize_discovery_and_tool_call(self):
+        portal.app.config["TESTING"] = True
+        claims = {"sub": "citizen:9876543210", "role": "citizen"}
+        with patch.object(mcp, "verify_mcp_auth", return_value=(claims, None)):
+            client = portal.app.test_client()
+            headers = {"Authorization": "Bearer test-token"}
+            initialized = client.post(
+                "/mcp/applicant",
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                headers=headers,
+            )
+            discovered = client.post(
+                "/mcp/applicant",
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                headers=headers,
+            )
+            called = client.post(
+                "/mcp/applicant",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "get_scheme_info", "arguments": {}},
+                },
+                headers=headers,
+            )
+            notification = client.post(
+                "/mcp/applicant",
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                headers=headers,
+            )
+
+        self.assertEqual(initialized.status_code, 200)
+        self.assertEqual(initialized.get_json()["result"]["protocolVersion"], "2024-11-05")
+        self.assertIn(
+            "get_scheme_info",
+            [tool["name"] for tool in discovered.get_json()["result"]["tools"]],
+        )
+        self.assertIn("minimum_age", called.get_json()["result"]["content"][0]["text"])
+        self.assertEqual(notification.status_code, 202)
+
+    def test_mcp_http_requires_auth_and_rejects_wrong_role(self):
+        portal.app.config["TESTING"] = True
+        client = portal.app.test_client()
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        unauthenticated = client.post("/mcp/officer", json=body)
+        self.assertEqual(unauthenticated.status_code, 401)
+        self.assertIn("WWW-Authenticate", unauthenticated.headers)
+
+        citizen_claims = {"sub": "citizen:9876543210", "role": "citizen"}
+        with patch.object(
+            mcp.portal_oauth,
+            "verify_token",
+            return_value=citizen_claims,
+        ):
+            wrong_role = client.post(
+                "/mcp/officer",
+                json=body,
+                headers={"Authorization": "Bearer test-token"},
+            )
+
+        self.assertEqual(wrong_role.status_code, 403)
+
+    def test_mcp_cors_is_limited_to_configured_origins(self):
+        portal.app.config["TESTING"] = True
+        with patch.dict(os.environ, {"MCP_ALLOWED_ORIGINS": "https://evaluator.example"}):
+            response = portal.app.test_client().options(
+                "/mcp/applicant",
+                headers={
+                    "Origin": "https://evaluator.example",
+                    "Access-Control-Request-Method": "POST",
+                },
+            )
+            denied = portal.app.test_client().options(
+                "/mcp/applicant",
+                headers={
+                    "Origin": "https://unlisted.example",
+                    "Access-Control-Request-Method": "POST",
+                },
+            )
+
+        self.assertEqual(
+            response.headers["Access-Control-Allow-Origin"],
+            "https://evaluator.example",
+        )
+        self.assertNotIn("Access-Control-Allow-Origin", denied.headers)
+
+
 class TestDeemedApprovalIST(unittest.TestCase):
     def test_now_ist_timezone(self):
         """Verify now_ist returns Asia/Kolkata wallclock time."""
@@ -430,6 +573,32 @@ class TestOTPFlow(unittest.TestCase):
             ok, msg = portal.verify_otp("9999999999", "123456")
             self.assertTrue(ok)
             self.assertIn("verified", msg.lower())
+            mock_cur.execute.assert_any_call(
+                "UPDATE otps SET invalidated = TRUE WHERE id = %s", (1,)
+            )
+            mock_conn.commit.assert_called_once()
+
+    def test_verified_otp_cannot_be_replayed(self):
+        with patch.object(portal, "get_db") as mock_get_db:
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_get_db.return_value = mock_conn
+            mock_conn.cursor.return_value = mock_cur
+            mock_cur.fetchone.side_effect = [
+                self._make_row("123456"),
+                self._make_row("123456", invalidated=True),
+            ]
+
+            first_ok, _ = portal.verify_otp("9999999999", "123456")
+            replay_ok, replay_msg = portal.verify_otp("9999999999", "123456")
+
+            self.assertTrue(first_ok)
+            self.assertFalse(replay_ok)
+            self.assertIn("locked", replay_msg.lower())
+            mock_cur.execute.assert_any_call(
+                "UPDATE otps SET invalidated = TRUE WHERE id = %s", (1,)
+            )
+            self.assertEqual(mock_conn.commit.call_count, 1)
 
     # ------------------------------------------------------------------
     # verify_otp: OTP expired
@@ -643,4 +812,3 @@ def run_tests():
 if __name__ == "__main__":
     success = run_tests()
     sys.exit(0 if success else 1)
-
