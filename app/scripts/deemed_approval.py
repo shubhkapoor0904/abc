@@ -14,10 +14,13 @@ import sys
 import configparser
 from datetime import datetime, timedelta
 
-import psycopg2
 import requests
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, BASE_DIR)
+
+import app as portal
+import database
 
 config = configparser.ConfigParser()
 CONFIG_PATH = os.path.join(BASE_DIR, "config", "app.ini")
@@ -32,18 +35,11 @@ def now_ist():
     return datetime.now(IST).replace(tzinfo=None)
 
 SLA_DAYS = config.getint("pension", "sla_days")
-SMS_GATEWAY_URL = config.get("app", "sms_gateway_url")
 
 
 def main():
     dbname = os.environ.get("SEWASETU_DB_NAME") or config.get("database", "name")
-    conn = psycopg2.connect(
-        host=config.get("database", "host"),
-        port=config.get("database", "port"),
-        dbname=dbname,
-        user=config.get("database", "user"),
-        password=config.get("database", "password"),
-    )
+    conn = database.connect(config, dbname)
     cur = conn.cursor()
     curr_time = now_ist()
     cutoff = curr_time - timedelta(days=SLA_DAYS)
@@ -60,18 +56,25 @@ def main():
                     "'not processed within SLA', %s)", (app_id, curr_time))
 
     conn.commit()
+    delivery_failures = 0
     for app_id, app_no, mobile in rows:
         try:
-            requests.post(SMS_GATEWAY_URL + "/api/send", json={
-                "to": mobile,
-                "text": "Sewa Setu: your pension application %s stands approved "
-                        "under the RTPS Act." % app_no}, timeout=5)
-        except Exception:
-            pass
+            portal.send_sms(
+                mobile,
+                "Sewa Setu: your pension application %s stands approved "
+                "under the RTPS Act." % app_no,
+            )
+        except requests.RequestException as exc:
+            delivery_failures += 1
+            print(
+                "SMS notification failed (%s)." % type(exc).__name__,
+                file=sys.stderr,
+            )
     print("%s deemed approval: %d applications approved"
           % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), len(rows)))
     cur.close()
     conn.close()
+    return 1 if delivery_failures else 0
 
 
 if __name__ == "__main__":
