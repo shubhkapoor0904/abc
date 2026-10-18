@@ -27,6 +27,26 @@ AGENT_BLOCKS = ["Sonari", "Rajapara", "Dhemaji Pathar"]
 VALID_REASON_CODES = ["UNDER_AGE", "MISSING_DOC", "INVALID_BANK", "DUPLICATE_CLAIM", "OUTSIDE_PILOT", "OTHER"]
 
 
+@mcp_bp.after_request
+def add_mcp_cors_headers(response):
+    origin = request.headers.get("Origin")
+    allowed_origins = {
+        value.strip()
+        for value in os.environ.get("MCP_ALLOWED_ORIGINS", "").split(",")
+        if value.strip()
+    }
+    if origin and (origin in allowed_origins or "*" in allowed_origins):
+        response.headers["Access-Control-Allow-Origin"] = (
+            "*" if "*" in allowed_origins else origin
+        )
+        response.headers["Access-Control-Allow-Headers"] = (
+            "Authorization, Content-Type, Accept, Mcp-Protocol-Version"
+        )
+        response.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        response.headers["Vary"] = "Origin"
+    return response
+
+
 def is_safe_upload_path(base_dir, candidate_path):
     """Validate that candidate_path is safely contained within base_dir using os.path.commonpath()."""
     return portal.is_safe_upload_path(base_dir, candidate_path)
@@ -650,6 +670,8 @@ def mcp_jsonrpc_endpoint(endpoint_type):
         })
         
     if method == "notifications/initialized":
+        if rpc_id is None:
+            return "", 202
         return jsonify({"jsonrpc": "2.0", "id": rpc_id, "result": {}})
         
     if method == "tools/list":

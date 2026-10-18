@@ -43,7 +43,11 @@ import app as portal
 
 oauth = Blueprint("oauth", __name__)
 
-ISSUER = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/")
+ISSUER = (
+    os.environ.get("PUBLIC_BASE_URL")
+    or os.environ.get("RENDER_EXTERNAL_URL")
+    or "http://localhost:8000"
+).rstrip("/")
 # Sign-ins are short and absolute: a session ends at a fixed time counted from the
 # consent, however often it is refreshed. Portals are used on shared phones and kiosks.
 SESSION = {
