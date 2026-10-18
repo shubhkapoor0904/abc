@@ -1,113 +1,94 @@
-# Sewa Setu — Old Age Pension Portal
+﻿# Sewa Setu
 
-Department of Social Welfare, Government of Purvanchal. Maintained in-house.
+Sewa Setu is a local Docker-based Old Age Pension portal for demo and evaluation. It includes the citizen portal, department admin portal, scheduler, simulated SMS gateway, MCP endpoints, and evaluation dashboard.
 
-## Running
+Important: this repo is for local, in-person evaluation only. It does not claim a public deployment or a live internet-accessible MCP service.
+
+## Prerequisites
+
+- Git
+- Docker Desktop installed and running
+- A working Docker Compose installation
+- Sufficient local disk space for PostgreSQL and the app
+
+## Clone and configure
 
 ```powershell
-$env:POSTGRES_PASSWORD = "choose-a-local-db-password"
-$env:ADMIN_PASSWORD = "choose-a-local-admin-password"
-$env:SECRET_KEY = "choose-a-local-session-key"
-docker compose up --build
+git clone https://github.com/shubhkapoor0904/sewasetu-assistant.git
+Set-Location "sewasetu-assistant"
+Copy-Item .env.example .env
+notepad .env
 ```
 
-- Portal: http://localhost:8000
-- Status portal: http://localhost:8000/status (mobile number + password; the
-  password is the applicant's date of birth as DDMMYYYY)
-- Departmental login: http://localhost:8000/admin (user `admin`, password from
-  `ADMIN_PASSWORD`)
-- Local-only SMS gateway console (simulated telecom): http://localhost:8000/__gateway/ —
-  OTPs and notifications appear here once "delivered" (1–4 s carrier latency).
-  The gateway's inbox is also readable as JSON at
-  `/__gateway/api/messages?to=<mobile>`.
-- Local database: Postgres, loaded from `seed/seed.sql` on first boot. This
-  snapshot is not safe for public deployment unless it has been reviewed and
-  replaced with synthetic data.
+Replace the example values with your own local credentials and save the file as `.env` (not `.env.txt`). The values are local-development-only and not production secrets.
 
-## Deploying
+- `POSTGRES_PASSWORD` configures the database password during fresh PostgreSQL initialization.
+- `ADMIN_PASSWORD` controls the departmental admin login used by the existing application code.
+- `SECRET_KEY` must be a private random secret for Flask session security.
+- `DEV_MODE=true` enables the local development behavior used by the Compose stack.
 
-The Render deployment Blueprint, production requirements, and remaining
-account setup steps are documented in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
-Do not use the local Compose stack for public hosting: it mounts the local seed
-snapshot and runs the simulated SMS gateway.
+A fresh clone should have a local `.env` file. If a tracked `.env` already exists in a different clone or branch, review it before changing repo history.
 
-## What the portal does
+## Start the application
 
-Citizen flow: mobile → OTP → personal details → address → bank details →
-age-proof upload → preview and declaration → application number. A nightly
-job (`scripts/deemed_approval.py`, via cron in the `scheduler` container)
-deems approved any application still pending after the 15-day statutory SLA.
-
-Rules enforced at submission, in `validate_application()` in `app/app.py`:
-applicant is 60 years of age or above; required fields and an age-proof
-document are present; the scheme window is open; and the mobile number holds
-no other active (pending / approved / deemed-approved) application. A pending
-application can be withdrawn from the status portal, after which the same
-mobile may apply again.
-
-Departmental users see a dashboard, list and filter applications, approve or
-reject pending ones, and see the audit trail per application.
-
-## Layout
-
-```
-app/          Flask application, templates, config, nightly job
-seed/         seed.sql — local data snapshot; review before any public deploy
-smsgw/        local-only simulated SMS gateway
+```powershell
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps
 ```
 
-## MCP Endpoints & Evaluation Dashboard
+If startup fails, inspect logs with:
 
-Sewa Setu exposes two RFC 9728 protected MCP HTTP endpoints:
-
-- **Applicant MCP Endpoint:** `https://<host>/mcp/applicant` (Scope: `citizen`)
-- **Officer MCP Endpoint:** `https://<host>/mcp/officer` (Scope: `officer`)
-- **Protected Resource Metadata:** `https://<host>/.well-known/oauth-protected-resource`
-- **Evaluation Dashboard:** `http://localhost:8000/eval-dashboard` (or `https://<host>/eval-dashboard`)
-
-### How a Client Signs In
-
-1. **Citizen Sign-In:**
-   - Client initiates OAuth 2.1 PKCE authorization request to `/oauth/authorize?scope=citizen&resource=https://<host>/mcp/applicant`.
-   - Citizen enters 10-digit mobile number on portal login page.
-   - Portal sends the 6-digit OTP using the configured SMS provider. The
-     simulated gateway is local-development-only and is disabled in production.
-   - Client/User verifies OTP and approves consent.
-   - Client exchanges authorization code for RS256 Bearer JWT token at `/oauth/token`.
-
-2. **Officer Sign-In (Grader / Local Demo Credentials):**
-   > [!NOTE]
-   > Local/demo officer passwords are development-only. Production accounts
-   > require unique passwords configured through the hosting provider.
-   - Client initiates OAuth 2.1 PKCE authorization request to `/oauth/authorize?scope=officer&resource=https://<host>/mcp/officer`.
-   - Officer logs in with departmental credentials:
-     - Superadmin and block-officer accounts are provisioned with deployment secrets; do not share passwords in the repository.
-   - Client receives Bearer JWT token with `aud = https://<host>/mcp/officer`.
-
-### Database Schema & Migrations
-
-For new deployments, `app/schema.sql` creates `applications.application_no` with a `UNIQUE` constraint.
-
-For existing deployments, an idempotent migration script is provided:
-```bash
-python app/scripts/migrate_unique_application_no.py
+```powershell
+docker compose logs --tail=100 app db scheduler smsgw
 ```
-This script safely checks for existing duplicates in the database without modifying or deleting records. If duplicate application numbers are found, it reports them and halts. If clean, it applies the `uq_applications_application_no` unique constraint.
 
-### Pilot Block Configuration (`AGENT_BLOCKS`)
+## Local application URLs
 
-The AI applicant assistant pilot operates for the designated pilot block subset:
-`AGENT_BLOCKS = ["Sonari", "Rajapara", "Dhemaji Pathar"]`.
-Applicants residing outside these pilot blocks receive a friendly refusal directing them to apply via the main portal UI or local counter.
+After the stack is running, use these local endpoints:
 
----
+- Citizen status portal: http://localhost:8000/status
+- Department admin portal: http://localhost:8000/admin
+- Evaluation dashboard: http://localhost:8000/eval-dashboard
+- Health check: http://localhost:8000/healthz
+- Simulated SMS gateway: http://localhost:8000/__gateway/
+- Applicant MCP endpoint: http://localhost:8000/mcp/applicant
+- Officer MCP endpoint: http://localhost:8000/mcp/officer
 
-## Documentation Index
+The browser UI routes return HTML pages. The MCP routes are Streamable HTTP JSON-RPC endpoints and are expected to reject a browser GET with HTTP 405; that is not an MCP failure by itself. Use an MCP client such as the evaluation harness or an OAuth-capable client to test the POST flow.
 
-- **Phase 0 Audit Notes:** [/docs/ARCHITECTURE_NOTES.md](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/docs/ARCHITECTURE_NOTES.md)
-- **Phase 1 Personas & Eval Plan:** [/evals/personas.md](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/evals/personas.md)
-- **One-Page Design Note:** [/docs/DESIGN_NOTE.md](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/docs/DESIGN_NOTE.md)
-- **3-Minute Loom Presentation Script:** [/docs/LOOM_SCRIPT.md](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/docs/LOOM_SCRIPT.md)
-- **Changelog & Fixes:** [/CHANGELOG.md](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/CHANGELOG.md)
-- **Evaluation Harness:** [/evals/eval_harness.py](file:///d:/sewasetu-ai-handout/sewasetu-ai-handout/evals/eval_harness.py)
-- **Deployment preparation:** [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+## Shutdown
+
+```powershell
+docker compose stop
+```
+
+This stops services without deleting the Docker volumes that contain the PostgreSQL data.
+
+Do not use `docker compose down -v` for the normal local workflow.
+
+## Database initialization and seed data
+
+The stack uses PostgreSQL with a normal portal database named `sewasetu` and an isolated evaluation database named `sewasetu_eval`.
+
+Fresh container startup initializes the schema with `app/schema.sql` and then runs `app/scripts/init_database.py`, which creates `sewasetu_eval` and ensures the application schema exists in both databases. The script is intentionally idempotent and does not drop or rewrite existing initialized volumes.
+
+- The app does not automatically change a password stored in an already-initialized PostgreSQL volume.
+- If an existing database volume has a password different from the value in `.env`, the safe path is to stop the app, inspect the current Postgres password in the volume, and then update the runtime environment or restore the correct local credentials manually. Do not run destructive reset commands.
+- The `seed/seed.sql` file is a local data snapshot and may contain sensitive records. It is not a public dataset and should not be redistributed outside the approved evaluation context. If the authorized dataset is absent, place the provided file in `seed/seed.sql` before starting the database. Without the approved seed file, a full fresh-clone dataset cannot be re-created from the public repo alone.
+
+## Local workflow notes
+
+The portal uses the local simulated SMS gateway for OTPs and notifications. This is intentional for a private local setup and not a public SMS integration.
+
+The public deployment requirement remains separate from the local Docker demo. Local `localhost` URLs are not public MCP endpoints and should not be described as publicly reachable services.
+
+## Documentation index
+
+- `docs/ARCHITECTURE_NOTES.md`
+- `docs/DESIGN_NOTE.md`
+- `docs/LOOM_SCRIPT.md`
+- `docs/IMPLEMENTATION_REVIEW.md`
+- `CHANGELOG.md`
+- `evals/eval_harness.py`
+- `evals/personas.md`

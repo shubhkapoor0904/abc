@@ -13,6 +13,7 @@ ENV/
 .env
 .env.local
 .env.*
+!.env.example
 
 # Node / frontend dependencies & local npm artifacts
 node_modules/
