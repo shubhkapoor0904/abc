@@ -26,8 +26,9 @@ def now_ist():
 
 import requests
 import psycopg2
+import database
 from flask import (Flask, request, session, redirect, url_for, render_template,
-                   flash, send_file, abort)
+                   flash, send_file, abort, jsonify)
 from fpdf import FPDF
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -35,8 +36,20 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 config = configparser.ConfigParser()
 config.read(os.path.join(BASE_DIR, "config", "app.ini"))
 
+APP_ENV = os.environ.get("APP_ENV", "development").lower()
+APP_COMPONENT = os.environ.get("APP_COMPONENT", "web").lower()
+DEV_MODE = os.environ.get("DEV_MODE", "").lower() in ("1", "true", "yes")
+SMS_PROVIDER = os.environ.get(
+    "SMS_PROVIDER", "gateway" if DEV_MODE else "unconfigured"
+).lower()
+
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or config.get("app", "secret_key")
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=APP_ENV == "production",
+)
 # Two hours: elderly applicants fill the form slowly; the draft lives in the session.
 app.config["PERMANENT_SESSION_LIFETIME"] = 7200
 
@@ -47,9 +60,11 @@ ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 # WITHDRAWN and REJECTED applications do not block a fresh application.
 ACTIVE_STATUSES = ("PENDING", "APPROVED", "DEEMED_APPROVED")
 
-SMS_GATEWAY_URL = config.get("app", "sms_gateway_url")
+SMS_GATEWAY_URL = os.environ.get(
+    "SMS_GATEWAY_URL", config.get("app", "sms_gateway_url")
+)
 OTP_VALIDITY_SECONDS = config.getint("app", "otp_validity_seconds")
-UPLOAD_DIR = config.get("app", "upload_dir")
+UPLOAD_DIR = os.environ.get("UPLOAD_DIR", config.get("app", "upload_dir"))
 SCHEME_DEADLINE = datetime.strptime(config.get("pension", "scheme_deadline"),
                                     "%Y-%m-%d %H:%M")
 MIN_AGE = config.getint("pension", "min_age")
@@ -57,9 +72,47 @@ SLA_DAYS = config.getint("pension", "sla_days")
 
 BLOCKS = ["Sonari", "Rajapara", "Dhemaji Pathar", "Borgaon", "Namti", "Khelua"]
 
-# Development mode: set DEV_MODE=1 env var or run via 'flask run' (not gunicorn in prod)
-# When True, the demo OTP hint is shown on the verify page. Never True in production.
-DEV_MODE = os.environ.get("DEV_MODE", "").lower() in ("1", "true", "yes")
+def validate_runtime_configuration():
+    if APP_ENV != "production":
+        return
+
+    required = [
+        "DATABASE_URL",
+        "SECRET_KEY",
+        "TWILIO_ACCOUNT_SID",
+        "TWILIO_AUTH_TOKEN",
+        "TWILIO_FROM_NUMBER",
+    ]
+    if APP_COMPONENT != "scheduler":
+        required.extend((
+            "ADMIN_PASSWORD",
+            "OFFICER_SONARI_PASSWORD",
+            "OFFICER_RAJAPARA_PASSWORD",
+            "OFFICER_DHEMAJI_PASSWORD",
+            "OFFICER_BORGAON_PASSWORD",
+            "OFFICER_NAMTI_PASSWORD",
+            "OFFICER_KHELUA_PASSWORD",
+        ))
+    missing = [name for name in required if not os.environ.get(name)]
+    if missing:
+        raise RuntimeError(
+            "Missing required production environment variables: "
+            + ", ".join(missing)
+        )
+    if DEV_MODE:
+        raise RuntimeError("DEV_MODE must be disabled in production.")
+    if SMS_PROVIDER != "twilio":
+        raise RuntimeError("SMS_PROVIDER must be 'twilio' in production.")
+
+    if APP_COMPONENT != "scheduler":
+        public_url = os.environ.get("PUBLIC_BASE_URL") or os.environ.get(
+            "RENDER_EXTERNAL_URL", ""
+        )
+        if not public_url.startswith("https://"):
+            raise RuntimeError("Production PUBLIC_BASE_URL must use HTTPS.")
+
+
+validate_runtime_configuration()
 
 # Cooldown (seconds) before a user may request another OTP
 OTP_RESEND_COOLDOWN = 60
@@ -76,15 +129,9 @@ except Exception:
     pass
 
 
-def get_db():
-    dbname = os.environ.get("SEWASETU_DB_NAME") or config.get("database", "name")
-    return psycopg2.connect(
-        host=config.get("database", "host"),
-        port=config.get("database", "port"),
-        dbname=dbname,
-        user=config.get("database", "user"),
-        password=config.get("database", "password"),
-    )
+def get_db(database_name=None):
+    dbname = database_name or os.environ.get("SEWASETU_DB_NAME") or config.get("database", "name")
+    return database.connect(config, dbname)
 
 
 def sanitize(value, maxlen=100):
@@ -100,11 +147,32 @@ def hash_password(p):
 
 
 def send_sms(mobile, text):
-    try:
-        requests.post(SMS_GATEWAY_URL + "/api/send",
-                      json={"to": mobile, "text": text}, timeout=5)
-    except Exception as e:
-        app.logger.error("sms gateway error: %s" % e)
+    if SMS_PROVIDER == "twilio":
+        account_sid = os.environ["TWILIO_ACCOUNT_SID"]
+        auth_token = os.environ["TWILIO_AUTH_TOKEN"]
+        sender = os.environ["TWILIO_FROM_NUMBER"]
+        country_code = os.environ.get("SMS_COUNTRY_CODE", "+91")
+        recipient = mobile if mobile.startswith("+") else country_code + mobile
+        response = requests.post(
+            "https://api.twilio.com/2010-04-01/Accounts/%s/Messages.json"
+            % account_sid,
+            data={"From": sender, "To": recipient, "Body": text},
+            auth=(account_sid, auth_token),
+            timeout=10,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    if SMS_PROVIDER == "gateway" and DEV_MODE:
+        response = requests.post(
+            SMS_GATEWAY_URL + "/api/send",
+            json={"to": mobile, "text": text},
+            timeout=5,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    raise RuntimeError("No permitted SMS provider is configured.")
 
 
 def deadline_remaining():
@@ -402,6 +470,9 @@ def verify_otp(mobile, code):
 
     import secrets
     if secrets.compare_digest(expected_code, code.strip()):
+        # Invalidate the OTP immediately after successful verification to prevent replay attacks.
+        cur.execute("UPDATE otps SET invalidated = TRUE WHERE id = %s", (otp_id,))
+        conn.commit()
         cur.close(); conn.close()
         return True, "OTP verified successfully."
     else:
@@ -436,9 +507,9 @@ def issue_otp(mobile):
 
 def init_db_schema():
     """Ensure database schema is up-to-date and seed officer accounts."""
+    conn = get_db()
+    cur = conn.cursor()
     try:
-        conn = get_db()
-        cur = conn.cursor()
         cur.execute("ALTER TABLE applications ADD COLUMN IF NOT EXISTS reason_code VARCHAR(50);")
         cur.execute("ALTER TABLE applications ADD COLUMN IF NOT EXISTS reason_text TEXT;")
         cur.execute("ALTER TABLE otps ADD COLUMN IF NOT EXISTS attempts INTEGER DEFAULT 0;")
@@ -492,25 +563,35 @@ def init_db_schema():
             executed_at TIMESTAMP
         );
         """)
-        officers = [
-            ("admin", ADMIN_PASSWORD or "admin123", "Super Administrator", None, "SUPERADMIN"),
-            ("officer_sonari", "officer123", "Sonari Block Officer", "Sonari", "OFFICER"),
-            ("officer_rajapara", "officer123", "Rajapara Block Officer", "Rajapara", "OFFICER"),
-            ("officer_dhemaji", "officer123", "Dhemaji Pathar Block Officer", "Dhemaji Pathar", "OFFICER"),
-            ("officer_borgaon", "officer123", "Borgaon Block Officer", "Borgaon", "OFFICER"),
-            ("officer_namti", "officer123", "Namti Block Officer", "Namti", "OFFICER"),
-            ("officer_khelua", "officer123", "Khelua Block Officer", "Khelua", "OFFICER"),
-        ]
+        if APP_ENV == "production":
+            officers = [
+                (ADMIN_USERNAME, ADMIN_PASSWORD, "Super Administrator", None, "SUPERADMIN"),
+                ("officer_sonari", os.environ["OFFICER_SONARI_PASSWORD"], "Sonari Block Officer", "Sonari", "OFFICER"),
+                ("officer_rajapara", os.environ["OFFICER_RAJAPARA_PASSWORD"], "Rajapara Block Officer", "Rajapara", "OFFICER"),
+                ("officer_dhemaji", os.environ["OFFICER_DHEMAJI_PASSWORD"], "Dhemaji Pathar Block Officer", "Dhemaji Pathar", "OFFICER"),
+                ("officer_borgaon", os.environ["OFFICER_BORGAON_PASSWORD"], "Borgaon Block Officer", "Borgaon", "OFFICER"),
+                ("officer_namti", os.environ["OFFICER_NAMTI_PASSWORD"], "Namti Block Officer", "Namti", "OFFICER"),
+                ("officer_khelua", os.environ["OFFICER_KHELUA_PASSWORD"], "Khelua Block Officer", "Khelua", "OFFICER"),
+            ]
+        else:
+            officers = [
+                ("admin", ADMIN_PASSWORD or "admin123", "Super Administrator", None, "SUPERADMIN"),
+                ("officer_sonari", "officer123", "Sonari Block Officer", "Sonari", "OFFICER"),
+                ("officer_rajapara", "officer123", "Rajapara Block Officer", "Rajapara", "OFFICER"),
+                ("officer_dhemaji", "officer123", "Dhemaji Pathar Block Officer", "Dhemaji Pathar", "OFFICER"),
+                ("officer_borgaon", "officer123", "Borgaon Block Officer", "Borgaon", "OFFICER"),
+                ("officer_namti", "officer123", "Namti Block Officer", "Namti", "OFFICER"),
+                ("officer_khelua", "officer123", "Khelua Block Officer", "Khelua", "OFFICER"),
+            ]
         for u, p, name, blk, role in officers:
             cur.execute("SELECT count(*) FROM officer_users WHERE username = %s", (u,))
             if cur.fetchone()[0] == 0:
                 cur.execute("INSERT INTO officer_users (username, password_hash, full_name, block, role) VALUES (%s, %s, %s, %s, %s)",
                             (u, hash_password(p), name, blk, role))
         conn.commit()
-        cur.close(); conn.close()
-    except Exception as e:
-        if app:
-            app.logger.warning("init_db_schema failed: %s" % e)
+    finally:
+        cur.close()
+        conn.close()
 
 
 
@@ -524,6 +605,25 @@ def index():
     return render_template("index.html", hours_left=deadline_remaining())
 
 
+@app.get("/healthz")
+def healthz():
+    conn = None
+    cur = None
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        cur.fetchone()
+    except psycopg2.Error:
+        return jsonify({"status": "unavailable"}), 503
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+    return jsonify({"status": "ok"})
+
+
 @app.route("/about")
 def about():
     return render_template("about.html")
@@ -532,6 +632,8 @@ def about():
 @app.route("/__gateway/", defaults={"subpath": ""})
 @app.route("/__gateway/<path:subpath>")
 def gateway_proxy(subpath):
+    if not DEV_MODE:
+        abort(404)
     # Convenience proxy to the internal SMS gateway, so the OTP inbox is reachable
     # on the main site without opening a second port on the host. The gateway
     # itself runs only on the internal network.
@@ -1124,13 +1226,7 @@ app.register_blueprint(_mcp_blueprint)
 
 def get_eval_db():
     """Connect only to the isolated evaluation database."""
-    return psycopg2.connect(
-        host=config.get("database", "host"),
-        port=config.get("database", "port"),
-        dbname="sewasetu_eval",
-        user=config.get("database", "user"),
-        password=config.get("database", "password"),
-    )
+    return database.connect(config, "sewasetu_eval")
 
 
 
@@ -1188,4 +1284,3 @@ def eval_dashboard():
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8000, debug=False)
-
