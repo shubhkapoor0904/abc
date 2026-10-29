@@ -792,8 +792,8 @@ def audit_demo_upload(mobile):
     conn = get_db()
     cur = conn.cursor()
     write_audit(
-        cur, None, "DEMO_UPLOAD_VALIDATED", "demo-citizen:" + mobile,
-        "validated only; not stored",
+        cur, None, "DEMO_UPLOAD_VALID", "demo:" + mobile,
+        "not stored",
     )
     conn.commit()
     cur.close()
@@ -845,7 +845,7 @@ def apply():
                                    demo_auth_enabled=True)
         try:
             issue_otp(mobile)
-        except RuntimeError as exc:
+        except (RuntimeError, PermissionError) as exc:
             flash(str(exc))
             return render_template("apply.html", captcha_q=make_captcha(),
                                    demo_auth_enabled=DEMO_AUTH_ENABLED)
@@ -938,11 +938,14 @@ def resend_otp():
 
     try:
         issue_otp(mobile)
-    except RuntimeError as exc:
+    except (RuntimeError, PermissionError) as exc:
         flash(str(exc))
         return redirect(url_for("verify"))
     session["otp_issued_at"] = now_ist().isoformat()
-    flash("A new OTP has been sent to %s. The previous OTP is now invalid." % mobile)
+    if DEMO_AUTH_ENABLED:
+        flash("Demo OTP generated. No SMS was sent. The previous OTP is now invalid.")
+    else:
+        flash("A new OTP has been sent to %s. The previous OTP is now invalid." % mobile)
     return redirect(url_for("verify"))
 
 
@@ -985,8 +988,8 @@ def upload_mcp():
         cur.execute("UPDATE upload_tokens SET used_at = %s WHERE token = %s", (now_ist(), token.strip()))
         if UPLOAD_STORAGE_MODE == "validation_only":
             write_audit(
-                cur, None, "DEMO_UPLOAD_VALIDATED", "demo-citizen:" + mobile,
-                "validated only; not stored",
+                cur, None, "DEMO_UPLOAD_VALID", "demo:" + mobile,
+                "not stored",
             )
         else:
             os.makedirs(UPLOAD_DIR, exist_ok=True)
