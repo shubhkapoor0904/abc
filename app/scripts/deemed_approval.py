@@ -37,7 +37,7 @@ def now_ist():
 SLA_DAYS = config.getint("pension", "sla_days")
 
 
-def main():
+def process_approvals():
     dbname = os.environ.get("SEWASETU_DB_NAME") or config.get("database", "name")
     conn = database.connect(config, dbname)
     cur = conn.cursor()
@@ -57,24 +57,38 @@ def main():
 
     conn.commit()
     delivery_failures = 0
-    for app_id, app_no, mobile in rows:
-        try:
-            portal.send_sms(
-                mobile,
-                "Sewa Setu: your pension application %s stands approved "
-                "under the RTPS Act." % app_no,
-            )
-        except requests.RequestException as exc:
-            delivery_failures += 1
-            print(
-                "SMS notification failed (%s)." % type(exc).__name__,
-                file=sys.stderr,
-            )
+    sms_unavailable = portal.APP_ENV == "demo"
+    if not sms_unavailable:
+        for app_id, app_no, mobile in rows:
+            try:
+                portal.send_sms(
+                    mobile,
+                    "Sewa Setu: your pension application %s stands approved "
+                    "under the RTPS Act." % app_no,
+                )
+            except requests.RequestException as exc:
+                delivery_failures += 1
+                print(
+                    "SMS notification failed (%s)." % type(exc).__name__,
+                    file=sys.stderr,
+                )
     print("%s deemed approval: %d applications approved"
           % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), len(rows)))
     cur.close()
     conn.close()
-    return 1 if delivery_failures else 0
+    return {
+        "approved": len(rows),
+        "sms_sent": max(0, len(rows) - delivery_failures) if not sms_unavailable else 0,
+        "sms_failed": delivery_failures,
+        "sms_unavailable": len(rows) if sms_unavailable else 0,
+    }
+
+
+def main():
+    result = process_approvals()
+    if result["sms_unavailable"]:
+        print("SMS notifications were not sent in demo mode.", file=sys.stderr)
+    return 1 if result["sms_failed"] else 0
 
 
 if __name__ == "__main__":
