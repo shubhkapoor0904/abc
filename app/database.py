@@ -12,7 +12,13 @@ def _database_url_for_name(dsn, database_name):
         raise ValueError("DATABASE_URL must be a PostgreSQL connection URL.")
 
     query = parse_qsl(parsed.query, keep_blank_values=True)
-    if os.environ.get("APP_ENV", "").lower() == "production":
+    db_host = (parsed.hostname or "").lower()
+    local_hosts = {"localhost", "127.0.0.1", "::1", "postgres", "db"}
+
+    if (
+        os.environ.get("APP_ENV", "").lower() == "production"
+        or db_host not in local_hosts
+    ):
         query = [(key, value) for key, value in query if key != "sslmode"]
         query.append(("sslmode", "require"))
 
