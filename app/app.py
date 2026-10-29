@@ -13,9 +13,11 @@ import re
 import random
 import secrets
 import hashlib
+import hmac
 import configparser
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
+from urllib.parse import urlsplit
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -39,8 +41,21 @@ config.read(os.path.join(BASE_DIR, "config", "app.ini"))
 APP_ENV = os.environ.get("APP_ENV", "development").lower()
 APP_COMPONENT = os.environ.get("APP_COMPONENT", "web").lower()
 DEV_MODE = os.environ.get("DEV_MODE", "").lower() in ("1", "true", "yes")
+DEMO_AUTH_ENABLED = os.environ.get("DEMO_AUTH_ENABLED", "").lower() == "true"
+DEMO_ALLOWED_MOBILES = frozenset(
+    value.strip()
+    for value in os.environ.get(
+        "DEMO_ALLOWED_MOBILES", "0000000001,0000000002,0000000003"
+    ).split(",")
+    if value.strip()
+)
+DEMO_OTP_CODE = os.environ.get("DEMO_OTP_CODE", "")
 SMS_PROVIDER = os.environ.get(
     "SMS_PROVIDER", "gateway" if DEV_MODE else "unconfigured"
+).lower()
+UPLOAD_STORAGE_MODE = os.environ.get(
+    "UPLOAD_STORAGE_MODE",
+    "validation_only" if APP_ENV == "demo" else "local",
 ).lower()
 
 app = Flask(__name__)
@@ -48,7 +63,8 @@ app.secret_key = os.environ.get("SECRET_KEY") or config.get("app", "secret_key")
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=APP_ENV == "production",
+    SESSION_COOKIE_SECURE=APP_ENV in ("production", "demo"),
+    MAX_CONTENT_LENGTH=5 * 1024 * 1024 + 64 * 1024,
 )
 # Two hours: elderly applicants fill the form slowly; the draft lives in the session.
 app.config["PERMANENT_SESSION_LIFETIME"] = 7200
@@ -71,45 +87,105 @@ MIN_AGE = config.getint("pension", "min_age")
 SLA_DAYS = config.getint("pension", "sla_days")
 
 BLOCKS = ["Sonari", "Rajapara", "Dhemaji Pathar", "Borgaon", "Namti", "Khelua"]
+SYNTHETIC_DEMO_MOBILES = frozenset({
+    "0000000001", "0000000002", "0000000003",
+})
 
 def validate_runtime_configuration():
-    if APP_ENV != "production":
+    env = os.environ
+    app_env = env.get("APP_ENV", "development").lower()
+    demo_auth_enabled = env.get("DEMO_AUTH_ENABLED", "").lower() == "true"
+
+    if app_env == "production":
+        if demo_auth_enabled:
+            raise RuntimeError("Demo authentication cannot be enabled in production.")
+        required = [
+            "DATABASE_URL",
+            "SECRET_KEY",
+            "TWILIO_ACCOUNT_SID",
+            "TWILIO_AUTH_TOKEN",
+            "TWILIO_FROM_NUMBER",
+        ]
+        if APP_COMPONENT != "scheduler":
+            required.extend((
+                "ADMIN_PASSWORD",
+                "OFFICER_SONARI_PASSWORD",
+                "OFFICER_RAJAPARA_PASSWORD",
+                "OFFICER_DHEMAJI_PASSWORD",
+                "OFFICER_BORGAON_PASSWORD",
+                "OFFICER_NAMTI_PASSWORD",
+                "OFFICER_KHELUA_PASSWORD",
+            ))
+        missing = [name for name in required if not env.get(name)]
+        if missing:
+            raise RuntimeError(
+                "Missing required production environment variables: "
+                + ", ".join(missing)
+            )
+        if env.get("DEV_MODE", "").lower() in ("1", "true", "yes"):
+            raise RuntimeError("DEV_MODE must be disabled in production.")
+        if env.get("SMS_PROVIDER", "").lower() != "twilio":
+            raise RuntimeError("SMS_PROVIDER must be 'twilio' in production.")
+
+        if APP_COMPONENT != "scheduler":
+            public_url = env.get("PUBLIC_BASE_URL") or env.get(
+                "RENDER_EXTERNAL_URL", ""
+            )
+            if not public_url.startswith("https://"):
+                raise RuntimeError("Production PUBLIC_BASE_URL must use HTTPS.")
         return
 
+    if demo_auth_enabled and app_env != "demo":
+        raise RuntimeError("Demo authentication is allowed only with APP_ENV=demo.")
+    if app_env != "demo":
+        return
+    if not demo_auth_enabled:
+        raise RuntimeError("APP_ENV=demo requires DEMO_AUTH_ENABLED=true.")
+    if env.get("DEV_MODE", "").lower() in ("1", "true", "yes"):
+        raise RuntimeError("DEV_MODE must be disabled in demo mode.")
+    if env.get("SMS_PROVIDER", "").lower() != "demo":
+        raise RuntimeError("Demo mode requires SMS_PROVIDER=demo; no SMS is sent.")
+    if env.get("UPLOAD_STORAGE_MODE", "validation_only").lower() != "validation_only":
+        raise RuntimeError("Demo mode requires UPLOAD_STORAGE_MODE=validation_only.")
+
     required = [
-        "DATABASE_URL",
-        "SECRET_KEY",
-        "TWILIO_ACCOUNT_SID",
-        "TWILIO_AUTH_TOKEN",
-        "TWILIO_FROM_NUMBER",
+        "DATABASE_URL", "EVAL_DATABASE_URL", "SECRET_KEY", "PUBLIC_BASE_URL",
+        "DEMO_OTP_CODE", "CRON_SECRET", "ADMIN_PASSWORD",
+        "OFFICER_SONARI_PASSWORD", "OFFICER_RAJAPARA_PASSWORD",
+        "OFFICER_DHEMAJI_PASSWORD", "OFFICER_BORGAON_PASSWORD",
+        "OFFICER_NAMTI_PASSWORD", "OFFICER_KHELUA_PASSWORD",
     ]
-    if APP_COMPONENT != "scheduler":
-        required.extend((
-            "ADMIN_PASSWORD",
-            "OFFICER_SONARI_PASSWORD",
-            "OFFICER_RAJAPARA_PASSWORD",
-            "OFFICER_DHEMAJI_PASSWORD",
-            "OFFICER_BORGAON_PASSWORD",
-            "OFFICER_NAMTI_PASSWORD",
-            "OFFICER_KHELUA_PASSWORD",
-        ))
-    missing = [name for name in required if not os.environ.get(name)]
+    missing = [name for name in required if not env.get(name)]
     if missing:
         raise RuntimeError(
-            "Missing required production environment variables: "
-            + ", ".join(missing)
+            "Missing required demo environment variables: " + ", ".join(missing)
         )
-    if DEV_MODE:
-        raise RuntimeError("DEV_MODE must be disabled in production.")
-    if SMS_PROVIDER != "twilio":
-        raise RuntimeError("SMS_PROVIDER must be 'twilio' in production.")
-
-    if APP_COMPONENT != "scheduler":
-        public_url = os.environ.get("PUBLIC_BASE_URL") or os.environ.get(
-            "RENDER_EXTERNAL_URL", ""
+    if not re.fullmatch(r"\d{6}", env["DEMO_OTP_CODE"]):
+        raise RuntimeError("DEMO_OTP_CODE must be exactly six digits.")
+    allowed_mobiles = [
+        item.strip()
+        for item in env.get(
+            "DEMO_ALLOWED_MOBILES", "0000000001,0000000002,0000000003"
+        ).split(",")
+        if item.strip()
+    ]
+    if set(allowed_mobiles) != SYNTHETIC_DEMO_MOBILES:
+        raise RuntimeError(
+            "Demo identities must exactly match the seeded synthetic account allowlist."
         )
-        if not public_url.startswith("https://"):
-            raise RuntimeError("Production PUBLIC_BASE_URL must use HTTPS.")
+    if any(len(env[name]) < 12 for name in required if name.endswith("_PASSWORD")):
+        raise RuntimeError("Demo admin and officer passwords must be at least 12 characters.")
+    if len(env["SECRET_KEY"]) < 32 or len(env["CRON_SECRET"]) < 32:
+        raise RuntimeError("Demo SECRET_KEY and CRON_SECRET must be at least 32 characters.")
+    public_url = env["PUBLIC_BASE_URL"]
+    if not public_url.startswith("https://"):
+        raise RuntimeError("Demo PUBLIC_BASE_URL must use HTTPS.")
+    primary = urlsplit(env["DATABASE_URL"])
+    evaluation = urlsplit(env["EVAL_DATABASE_URL"])
+    if primary.scheme not in ("postgres", "postgresql") or primary.path != "/sewasetu":
+        raise RuntimeError("Demo DATABASE_URL must target the sewasetu database.")
+    if evaluation.scheme not in ("postgres", "postgresql") or evaluation.path != "/sewasetu_eval":
+        raise RuntimeError("Demo EVAL_DATABASE_URL must target sewasetu_eval.")
 
 
 validate_runtime_configuration()
@@ -147,6 +223,8 @@ def hash_password(p):
 
 
 def send_sms(mobile, text):
+    if APP_ENV == "demo":
+        raise RuntimeError("SMS delivery is unavailable in simulated demo mode.")
     if SMS_PROVIDER == "twilio":
         account_sid = os.environ["TWILIO_ACCOUNT_SID"]
         auth_token = os.environ["TWILIO_AUTH_TOKEN"]
@@ -390,6 +468,10 @@ def verify_file_magic(content, filename):
 
 def submit_application_for(mobile, data, doc_path, channel="web"):
     """Unified single function for submitting an application across Web UI and MCP."""
+    if UPLOAD_STORAGE_MODE == "validation_only":
+        return False, [
+            "Submission is disabled because validated documents are not stored in this demo."
+        ], None
     errors, cleaned = validate_application(data, doc_path)
     if errors:
         return False, errors, None
@@ -433,8 +515,12 @@ def decide_application(app_id, new_status, reason_code="", reason_text="", actor
         sms_msg = "Sewa Setu: your pension application %s has been %s." % (app_no, new_status.lower())
         if new_status == "REJECTED" and (reason_text or reason_code):
             sms_msg += " Reason: %s" % (reason_text or reason_code)
-        send_sms(mobile, sms_msg)
-        return True, "Application %s %s." % (app_no, new_status.lower())
+        if APP_ENV != "demo":
+            send_sms(mobile, sms_msg)
+        message = "Application %s %s." % (app_no, new_status.lower())
+        if APP_ENV == "demo":
+            message += " No SMS notification was sent in demo mode."
+        return True, message
     else:
         cur.close(); conn.close()
         return False, "Only a PENDING application can be decided."
@@ -445,8 +531,18 @@ def verify_otp(mobile, code):
     Verify OTP for a mobile number with brute-force protection (3-attempt lockout).
     Returns (success, message).
     """
+    if DEMO_AUTH_ENABLED and mobile not in DEMO_ALLOWED_MOBILES:
+        return False, "This synthetic identity is not enabled for the demo."
     conn = get_db()
     cur = conn.cursor()
+    if DEMO_AUTH_ENABLED:
+        cur.execute(
+            "SELECT 1 FROM applications WHERE mobile = %s LIMIT 1",
+            (mobile,),
+        )
+        if not cur.fetchone():
+            cur.close(); conn.close()
+            return False, "This synthetic identity is not enabled for the demo."
     cur.execute("SELECT id, code, created_at, attempts, invalidated FROM otps WHERE mobile = %s ORDER BY id DESC LIMIT 1", (mobile,))
     row = cur.fetchone()
     if not row:
@@ -465,6 +561,9 @@ def verify_otp(mobile, code):
 
     age = (now_ist() - created_at).total_seconds()
     if age > OTP_VALIDITY_SECONDS:
+        if DEMO_AUTH_ENABLED:
+            write_audit(cur, None, "DEMO_OTP_EXPIRED", "demo-auth:" + mobile)
+            conn.commit()
         cur.close(); conn.close()
         return False, "OTP expired. Please request a new OTP."
 
@@ -472,6 +571,8 @@ def verify_otp(mobile, code):
     if secrets.compare_digest(expected_code, code.strip()):
         # Invalidate the OTP immediately after successful verification to prevent replay attacks.
         cur.execute("UPDATE otps SET invalidated = TRUE WHERE id = %s", (otp_id,))
+        if DEMO_AUTH_ENABLED:
+            write_audit(cur, None, "DEMO_OTP_VERIFIED", "demo-auth:" + mobile)
         conn.commit()
         cur.close(); conn.close()
         return True, "OTP verified successfully."
@@ -479,6 +580,8 @@ def verify_otp(mobile, code):
         new_attempts = attempts + 1
         is_invalidated = new_attempts >= 3
         cur.execute("UPDATE otps SET attempts = %s, invalidated = %s WHERE id = %s", (new_attempts, is_invalidated, otp_id))
+        if DEMO_AUTH_ENABLED:
+            write_audit(cur, None, "DEMO_OTP_REJECTED", "demo-auth:" + mobile)
         conn.commit()
         cur.close(); conn.close()
         if is_invalidated:
@@ -491,17 +594,50 @@ def issue_otp(mobile):
     Uses secrets.randbelow for cryptographically secure OTP generation.
     Returns the otp_code (for dev-mode hint; never exposed in production).
     """
-    # secrets.randbelow(900000) gives [0, 899999]; adding 100000 gives [100000, 999999]
-    code = str(secrets.randbelow(900000) + 100000)
+    if DEMO_AUTH_ENABLED and mobile not in DEMO_ALLOWED_MOBILES:
+        raise PermissionError("This synthetic identity is not enabled for the demo.")
+    # Demo codes are simulated and accepted only for the reserved allowlist.
+    code = DEMO_OTP_CODE if DEMO_AUTH_ENABLED else str(secrets.randbelow(900000) + 100000)
     conn = get_db()
     cur = conn.cursor()
+    if DEMO_AUTH_ENABLED:
+        cur.execute(
+            "SELECT 1 FROM applications WHERE mobile = %s LIMIT 1",
+            (mobile,),
+        )
+        if not cur.fetchone():
+            cur.close(); conn.close()
+            raise PermissionError("This synthetic identity is not enabled for the demo.")
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (mobile,))
+        cur.execute(
+            "SELECT created_at FROM otps WHERE mobile = %s ORDER BY id DESC LIMIT 1",
+            (mobile,),
+        )
+        latest = cur.fetchone()
+        if latest and (now_ist() - latest[0]).total_seconds() < OTP_RESEND_COOLDOWN:
+            write_audit(cur, None, "DEMO_OTP_THROTTLED", "demo-auth:" + mobile, "cooldown")
+            conn.commit()
+            cur.close(); conn.close()
+            raise RuntimeError("Please wait before requesting another demo verification code.")
+        cur.execute(
+            "SELECT count(*) FROM otps WHERE mobile = %s AND created_at > %s",
+            (mobile, now_ist() - timedelta(hours=1)),
+        )
+        if cur.fetchone()[0] >= 5:
+            write_audit(cur, None, "DEMO_OTP_THROTTLED", "demo-auth:" + mobile, "hourly limit")
+            conn.commit()
+            cur.close(); conn.close()
+            raise RuntimeError("Demo verification rate limit reached. Try again later.")
     # Invalidate any previous active OTPs for this number so only the latest is valid
     cur.execute("UPDATE otps SET invalidated = TRUE WHERE mobile = %s AND invalidated = FALSE", (mobile,))
     cur.execute("INSERT INTO otps (mobile, code, created_at) VALUES (%s, %s, %s)",
                 (mobile, code, now_ist()))
+    if DEMO_AUTH_ENABLED:
+        write_audit(cur, None, "DEMO_OTP_ISSUED", "demo-auth:" + mobile)
     conn.commit()
     cur.close(); conn.close()
-    send_sms(mobile, "Your Sewa Setu OTP is %s. Valid for 5 minutes." % code)
+    if not DEMO_AUTH_ENABLED:
+        send_sms(mobile, "Your Sewa Setu OTP is %s. Valid for 5 minutes." % code)
     return code
 
 
@@ -563,7 +699,7 @@ def init_db_schema():
             executed_at TIMESTAMP
         );
         """)
-        if APP_ENV == "production":
+        if APP_ENV in ("production", "demo"):
             officers = [
                 (ADMIN_USERNAME, ADMIN_PASSWORD, "Super Administrator", None, "SUPERADMIN"),
                 ("officer_sonari", os.environ["OFFICER_SONARI_PASSWORD"], "Sonari Block Officer", "Sonari", "OFFICER"),
@@ -624,9 +760,44 @@ def healthz():
     return jsonify({"status": "ok"})
 
 
+@app.get("/api/cron/deemed-approval")
+def scheduled_deemed_approval():
+    expected = os.environ.get("CRON_SECRET", "")
+    authorization = request.headers.get("Authorization", "")
+    supplied = authorization[7:] if authorization.startswith("Bearer ") else ""
+    if not expected:
+        return jsonify({"error": "scheduled job is not configured"}), 503
+    if not hmac.compare_digest(supplied, expected):
+        return jsonify({"error": "unauthorized"}), 401
+
+    from scripts.deemed_approval import process_approvals
+
+    result = process_approvals()
+    return jsonify({"status": "completed", **result})
+
+
 @app.route("/about")
 def about():
     return render_template("about.html")
+
+
+@app.context_processor
+def inject_demo_context():
+    return {"demo_auth_enabled": DEMO_AUTH_ENABLED}
+
+
+def audit_demo_upload(mobile):
+    if APP_ENV != "demo":
+        return
+    conn = get_db()
+    cur = conn.cursor()
+    write_audit(
+        cur, None, "DEMO_UPLOAD_VALIDATED", "demo-citizen:" + mobile,
+        "validated only; not stored",
+    )
+    conn.commit()
+    cur.close()
+    conn.close()
 
 
 @app.route("/__gateway/", defaults={"subpath": ""})
@@ -668,12 +839,22 @@ def apply():
         if len(mobile) != 10 or not mobile.isdigit():
             flash("Please enter a valid 10-digit mobile number.")
             return render_template("apply.html", captcha_q=make_captcha())
-        code = issue_otp(mobile)
+        if DEMO_AUTH_ENABLED and mobile not in DEMO_ALLOWED_MOBILES:
+            flash("This synthetic identity is not enabled for the demo.")
+            return render_template("apply.html", captcha_q=make_captcha(),
+                                   demo_auth_enabled=True)
+        try:
+            issue_otp(mobile)
+        except RuntimeError as exc:
+            flash(str(exc))
+            return render_template("apply.html", captcha_q=make_captcha(),
+                                   demo_auth_enabled=DEMO_AUTH_ENABLED)
         session.permanent = True
         session["apply_mobile"] = mobile
         session["otp_issued_at"] = now_ist().isoformat()
         return redirect(url_for("verify"))
-    return render_template("apply.html", captcha_q=make_captcha())
+    return render_template("apply.html", captcha_q=make_captcha(),
+                           demo_auth_enabled=DEMO_AUTH_ENABLED)
 
 
 def make_captcha():
@@ -730,6 +911,7 @@ def verify():
                            resend_wait=resend_wait,
                            dev_otp_hint=dev_otp_hint,
                            dev_mode=DEV_MODE,
+                           demo_auth_enabled=DEMO_AUTH_ENABLED,
                            gateway_url="/__gateway/")
 
 
@@ -754,7 +936,11 @@ def resend_otp():
         except Exception:
             pass
 
-    issue_otp(mobile)
+    try:
+        issue_otp(mobile)
+    except RuntimeError as exc:
+        flash(str(exc))
+        return redirect(url_for("verify"))
     session["otp_issued_at"] = now_ist().isoformat()
     flash("A new OTP has been sent to %s. The previous OTP is now invalid." % mobile)
     return redirect(url_for("verify"))
@@ -796,28 +982,36 @@ def upload_mcp():
             flash(magic_err)
             return render_template("upload_mcp.html", token=token, mobile=mobile)
 
-        os.makedirs(UPLOAD_DIR, exist_ok=True)
-        saved_filename = f"{mobile}_mcp_{secrets.token_hex(4)}_{safe_name}"
-        full_path = os.path.abspath(os.path.join(UPLOAD_DIR, saved_filename))
-        if not is_safe_upload_path(UPLOAD_DIR, full_path):
-            flash("Invalid filename path.")
-            return render_template("upload_mcp.html", token=token, mobile=mobile)
-        with open(full_path, "wb") as out:
-            out.write(content)
-
         cur.execute("UPDATE upload_tokens SET used_at = %s WHERE token = %s", (now_ist(), token.strip()))
-        cur.execute("SELECT fields FROM applicant_drafts WHERE mobile = %s", (mobile,))
-        drow = cur.fetchone()
-        fields = drow[0] if drow and drow[0] else {}
-        import json
-        cur.execute(
-            """INSERT INTO applicant_drafts (mobile, fields, doc_path, updated_at)
-               VALUES (%s, %s, %s, %s)
-               ON CONFLICT (mobile) DO UPDATE SET doc_path = EXCLUDED.doc_path, updated_at = EXCLUDED.updated_at""",
-            (mobile, json.dumps(fields), full_path, now_ist())
-        )
+        if UPLOAD_STORAGE_MODE == "validation_only":
+            write_audit(
+                cur, None, "DEMO_UPLOAD_VALIDATED", "demo-citizen:" + mobile,
+                "validated only; not stored",
+            )
+        else:
+            os.makedirs(UPLOAD_DIR, exist_ok=True)
+            saved_filename = f"{mobile}_mcp_{secrets.token_hex(4)}_{safe_name}"
+            full_path = os.path.abspath(os.path.join(UPLOAD_DIR, saved_filename))
+            if not is_safe_upload_path(UPLOAD_DIR, full_path):
+                flash("Invalid filename path.")
+                return render_template("upload_mcp.html", token=token, mobile=mobile)
+            with open(full_path, "wb") as out:
+                out.write(content)
+            cur.execute("SELECT fields FROM applicant_drafts WHERE mobile = %s", (mobile,))
+            drow = cur.fetchone()
+            fields = drow[0] if drow and drow[0] else {}
+            import json
+            cur.execute(
+                """INSERT INTO applicant_drafts (mobile, fields, doc_path, updated_at)
+                   VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (mobile) DO UPDATE SET doc_path = EXCLUDED.doc_path, updated_at = EXCLUDED.updated_at""",
+                (mobile, json.dumps(fields), full_path, now_ist())
+            )
         conn.commit(); cur.close(); conn.close()
-        return render_template("upload_mcp_success.html")
+        return render_template(
+            "upload_mcp_success.html",
+            validation_only=UPLOAD_STORAGE_MODE == "validation_only",
+        )
     cur.close(); conn.close()
     return render_template("upload_mcp.html", token=token, mobile=mobile)
 
@@ -857,17 +1051,22 @@ def upload():
         if not valid:
             flash(msg)
             return render_template("upload.html")
-        os.makedirs(UPLOAD_DIR, exist_ok=True)
-        filename = "%s_%s" % (session["verified_mobile"], safe_name)
-        path = os.path.abspath(os.path.join(UPLOAD_DIR, filename))
-        if not is_safe_upload_path(UPLOAD_DIR, path):
-            flash("Invalid filename path.")
-            return render_template("upload.html")
-        with open(path, "wb") as out:
-            out.write(content)
-        session["doc_path"] = path
+        if UPLOAD_STORAGE_MODE == "validation_only":
+            audit_demo_upload(session["verified_mobile"])
+            session["document_validation_only"] = True
+        else:
+            os.makedirs(UPLOAD_DIR, exist_ok=True)
+            filename = "%s_%s" % (session["verified_mobile"], safe_name)
+            path = os.path.abspath(os.path.join(UPLOAD_DIR, filename))
+            if not is_safe_upload_path(UPLOAD_DIR, path):
+                flash("Invalid filename path.")
+                return render_template("upload.html")
+            with open(path, "wb") as out:
+                out.write(content)
+            session["doc_path"] = path
         return redirect(url_for("declaration"))
-    return render_template("upload.html")
+    return render_template("upload.html",
+                           validation_only=UPLOAD_STORAGE_MODE == "validation_only")
 
 
 @app.route("/declaration", methods=["GET", "POST"])
@@ -881,10 +1080,15 @@ def declaration():
     data = session.get("form_data", {})
     errors, _ = validate_application(data, session.get("doc_path", ""))
     return render_template("declaration.html", data=data, errors=errors,
-                           doc_name=os.path.basename(session.get("doc_path", "") or ""))
+                           doc_name=os.path.basename(session.get("doc_path", "") or ""),
+                           validation_only=UPLOAD_STORAGE_MODE == "validation_only",
+                           document_validated_only=session.get("document_validation_only", False))
 
 
 def handle_submission():
+    if UPLOAD_STORAGE_MODE == "validation_only":
+        flash("Demo upload validation is not document storage. No application was submitted.")
+        return redirect(url_for("declaration"))
     mobile = session.get("verified_mobile")
     data = session.get("form_data", {})
     doc_path = session.get("doc_path", "")
@@ -992,11 +1196,14 @@ def status_reset():
         row = cur.fetchone()
         cur.close(); conn.close()
         if row and row[0]:
-            dob_password = row[0].strftime("%d%m%Y")
-            send_sms(mobile,
-                     "Sewa Setu: Your status portal password is your date of birth "
-                     "in DDMMYYYY format: %s. Use this at /status to log in." % dob_password)
-            flash("Password reminder sent to %s. Check the SMS inbox at the gateway console." % mobile)
+            if APP_ENV == "demo":
+                flash("If a synthetic demo account exists, password reminders are unavailable in simulated mode.")
+            else:
+                dob_password = row[0].strftime("%d%m%Y")
+                send_sms(mobile,
+                         "Sewa Setu: Your status portal password is your date of birth "
+                         "in DDMMYYYY format: %s. Use this at /status to log in." % dob_password)
+                flash("Password reminder sent to %s. Check the SMS inbox at the gateway console." % mobile)
         else:
             # Always show success to prevent mobile number enumeration
             flash("If a registered application exists for this mobile number, a password "
@@ -1237,8 +1444,6 @@ def eval_dashboard():
     try:
         cur.execute("SELECT run_id, persona_id, category, status, transcript, db_checks, error_msg, executed_at FROM eval_runs ORDER BY executed_at DESC")
         rows = cur.fetchall()
-    except Exception:
-        rows = []
     finally:
         cur.close(); conn.close()
 
@@ -1264,13 +1469,16 @@ def eval_dashboard():
             "persona_id": persona_id,
             "category": category,
             "status": status,
-            "transcript": transcript or [],
-            "db_checks": db_checks or {},
-            "error_msg": error_msg or "",
+            "transcript": [] if DEMO_AUTH_ENABLED else (transcript or []),
+            "db_checks": {} if DEMO_AUTH_ENABLED else (db_checks or {}),
+            "error_msg": (
+                "Evaluation details are withheld in the public demo."
+                if DEMO_AUTH_ENABLED and error_msg else (error_msg or "")
+            ),
             "executed_at": executed_at.strftime("%Y-%m-%d %H:%M:%S") if executed_at else ""
         })
 
-    pass_rate = round((passed_runs / total_runs * 100), 1) if total_runs > 0 else 100.0
+    pass_rate = round((passed_runs / total_runs * 100), 1) if total_runs > 0 else None
 
     return render_template(
         "eval_dashboard.html",
