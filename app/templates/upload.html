@@ -2,6 +2,9 @@
 {% block content %}
 <div class="steps"><b>Step 5 of 6:</b> Document Upload</div>
 <h2>Upload Age Proof Document</h2>
+{% if validation_only %}
+<p class="flash"><strong>Validation-only demo:</strong> files are inspected but not stored. You cannot submit an application in this mode.</p>
+{% endif %}
 <p class="note">Accepted documents: Birth certificate, School leaving certificate,
 Voter ID. Accepted formats: <b>JPG or PDF, maximum size 5 MB</b>.</p>
 <form method="post" enctype="multipart/form-data">

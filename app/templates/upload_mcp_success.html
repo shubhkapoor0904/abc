@@ -1,7 +1,12 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="steps">Upload Complete</div>
+{% if validation_only %}
+<h2>Document Validation Complete (Not Stored)</h2>
+<p class="flash"><strong>Public demo:</strong> the file passed validation but was not saved. No document is attached and application submission is disabled.</p>
+{% else %}
 <h2>Document Attached Successfully</h2>
 <p class="note">Your age proof document has been attached to your pending application draft.</p>
 <p>You may now close this browser tab and return to your AI Assistant conversation to review and submit your application.</p>
+{% endif %}
 {% endblock %}
