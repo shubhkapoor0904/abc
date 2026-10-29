@@ -8,11 +8,16 @@ Sign in to continue. {% if role == 'citizen' %}<b>Enter the OTP only on this pag
   <form method="post">
     <label>Mobile Number</label>
     <input type="text" name="mobile" maxlength="10" placeholder="10 digit mobile number">
+    {% if demo_auth_enabled %}<p class="note">Demo sign-in is simulated and limited to configured synthetic identities. No SMS is sent.</p>{% endif %}
     <p><button class="btn" type="submit">Send OTP</button></p>
   </form>
   {% else %}
   <form method="post">
+    {% if demo_auth_enabled %}
+    <p class="note">A simulated verification code is active for {{ pending_mobile }}. Obtain it from the demo operator; no SMS is sent.</p>
+    {% else %}
     <p class="note">An OTP has been sent to {{ pending_mobile }}.</p>
+    {% endif %}
     <label>OTP</label>
     <input type="text" name="otp" maxlength="6" style="max-width:160px">
     <p><button class="btn" type="submit">Verify</button></p>

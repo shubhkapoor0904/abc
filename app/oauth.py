@@ -373,30 +373,16 @@ def login():
                 if len(mobile) != 10 or not mobile.isdigit():
                     flash("Please enter a valid 10-digit mobile number.")
                 else:
-                    code = "%06d" % secrets.randbelow(1000000)
-                    conn = portal.get_db()
-                    cur = conn.cursor()
-
-                    cur.execute(
-                        "UPDATE otps SET invalidated = TRUE "
-                        "WHERE mobile = %s AND invalidated = FALSE",
-                        (mobile,),
-                    )
-                    cur.execute(
-                        "INSERT INTO otps (mobile, code, created_at) "
-                        "VALUES (%s, %s, %s)",
-                        (mobile, code, portal.now_ist()),
-                    )
-                    conn.commit()
-                    cur.close()
-                    conn.close()
-
-                    portal.send_sms(
-                        mobile,
-                        "Your Sewa Setu OTP is %s. Valid for 5 minutes." % code,
-                    )
-                    _update_request(rid, pending_mobile=mobile)
-                    req["pending_mobile"] = mobile
+                    if portal.DEMO_AUTH_ENABLED and mobile not in portal.DEMO_ALLOWED_MOBILES:
+                        flash("This synthetic identity is not enabled for the demo.")
+                    else:
+                        try:
+                            portal.issue_otp(mobile)
+                        except (PermissionError, RuntimeError) as exc:
+                            flash(str(exc))
+                        else:
+                            _update_request(rid, pending_mobile=mobile)
+                            req["pending_mobile"] = mobile
         else:
             u = request.form.get("username", "").strip()
             p = request.form.get("password", "")
