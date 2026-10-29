@@ -25,22 +25,37 @@ mcp_bp = Blueprint("mcp", __name__)
 
 AGENT_BLOCKS = ["Sonari", "Rajapara", "Dhemaji Pathar"]
 VALID_REASON_CODES = ["UNDER_AGE", "MISSING_DOC", "INVALID_BANK", "DUPLICATE_CLAIM", "OUTSIDE_PILOT", "OTHER"]
+MCP_PROTOCOL_VERSION = "2025-11-25"
+
+
+def _configured_mcp_origins():
+    return {
+        value.strip()
+        for value in os.environ.get("MCP_ALLOWED_ORIGINS", "").split(",")
+        if value.strip() and value.strip() != "*"
+    }
+
+
+def _origin_allowed(origin):
+    return origin is None or origin in _configured_mcp_origins()
+
+
+def _accepts_required_mcp_types():
+    accepted = {
+        media_type.lower()
+        for media_type, quality in request.accept_mimetypes
+        if quality > 0
+    }
+    return {"application/json", "text/event-stream"} <= accepted
 
 
 @mcp_bp.after_request
 def add_mcp_cors_headers(response):
     origin = request.headers.get("Origin")
-    allowed_origins = {
-        value.strip()
-        for value in os.environ.get("MCP_ALLOWED_ORIGINS", "").split(",")
-        if value.strip()
-    }
-    if origin and (origin in allowed_origins or "*" in allowed_origins):
-        response.headers["Access-Control-Allow-Origin"] = (
-            "*" if "*" in allowed_origins else origin
-        )
+    if origin and _origin_allowed(origin):
+        response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Headers"] = (
-            "Authorization, Content-Type, Accept, Mcp-Protocol-Version"
+            "Authorization, Content-Type, Accept, MCP-Protocol-Version"
         )
         response.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
         response.headers["Vary"] = "Origin"
@@ -95,6 +110,12 @@ def verify_mcp_auth(endpoint_type):
     elif endpoint_type == "officer":
         if role != "officer" or not subject.startswith("officer:"):
             resp = make_response(jsonify({"error": "forbidden", "error_description": "Officer scope token required"}), 403)
+            return None, resp
+        if not _get_officer_authorization(subject.split(":", 1)[1]):
+            resp = make_response(jsonify({
+                "error": "forbidden",
+                "error_description": "Officer account is not currently authorized",
+            }), 403)
             return None, resp
             
     # Check token revocation
@@ -295,6 +316,17 @@ def tool_attach_age_proof(mobile, file_content_base64=None, filename=None):
     valid_magic, magic_err = portal.verify_file_magic(content, safe_name)
     if not valid_magic:
         return {"error": magic_err}
+
+    if portal.UPLOAD_STORAGE_MODE == "validation_only":
+        portal.audit_demo_upload(mobile)
+        return {
+            "status": "validated_not_stored",
+            "file_name": safe_name,
+            "message": (
+                "The document passed file validation but was not stored. "
+                "Demo submissions remain disabled because durable document storage is unavailable."
+            ),
+        }
         
     os.makedirs(portal.UPLOAD_DIR, exist_ok=True)
     saved_filename = f"{mobile}_{secrets.token_hex(4)}_{safe_name}"
@@ -328,6 +360,13 @@ def tool_attach_age_proof(mobile, file_content_base64=None, filename=None):
 
 
 def tool_review_application(mobile):
+    if portal.UPLOAD_STORAGE_MODE == "validation_only":
+        return {
+            "error": (
+                "The demo can validate a document but does not store it. "
+                "Application review and submission are unavailable."
+            )
+        }
     conn = portal.get_db()
     cur = conn.cursor()
     cur.execute("SELECT fields, doc_path FROM applicant_drafts WHERE mobile = %s", (mobile,))
@@ -382,6 +421,13 @@ def tool_review_application(mobile):
 
 
 def tool_submit_application(mobile, confirmation_token):
+    if portal.UPLOAD_STORAGE_MODE == "validation_only":
+        return {
+            "error": (
+                "Submission is disabled: demo upload validation does not store documents, "
+                "so no application can be durably submitted."
+            )
+        }
     if not confirmation_token:
         return {"error": "confirmation_token is required."}
         
@@ -462,18 +508,27 @@ def tool_applicant_sign_out(mobile, token):
 # OFFICER MCP TOOLS IMPLEMENTATION
 # ---------------------------------------------------------------------------
 
-def _get_officer_block(username):
+def _get_officer_authorization(username):
     conn = portal.get_db(); cur = conn.cursor()
     cur.execute("SELECT block, role FROM officer_users WHERE username = %s", (username,))
     row = cur.fetchone()
     cur.close(); conn.close()
-    if row:
-        return row[0] # Block name or None for superadmin
+    if not row:
+        return None
+
+    block, role = row
+    if role == "SUPERADMIN" and block is None:
+        return {"role": role, "block": None}
+    if role == "OFFICER" and block in portal.BLOCKS:
+        return {"role": role, "block": block}
     return None
 
 
 def tool_officer_get_queue(officer_user, limit=50, filter_status="PENDING"):
-    officer_block = _get_officer_block(officer_user)
+    authorization = _get_officer_authorization(officer_user)
+    if not authorization:
+        return {"error": "Officer account is not currently authorized."}
+    officer_block = authorization["block"]
     conn = portal.get_db(); cur = conn.cursor()
     
     query = ("SELECT id, application_no, applicant_name, dob, village, block, submitted_at "
@@ -525,12 +580,17 @@ def tool_officer_get_queue(officer_user, limit=50, filter_status="PENDING"):
     return {
         "queue": queue,
         "status_counts": status_counts,
-        "officer_assigned_block": officer_block or "ALL (Superadmin)"
+        "officer_assigned_block": (
+            officer_block if officer_block else "ALL (Superadmin)"
+        )
     }
 
 
 def tool_officer_get_case(officer_user, application_number):
-    officer_block = _get_officer_block(officer_user)
+    authorization = _get_officer_authorization(officer_user)
+    if not authorization:
+        return {"error": "Officer account is not currently authorized."}
+    officer_block = authorization["block"]
     conn = portal.get_db(); cur = conn.cursor()
     cur.execute("SELECT id, application_no, applicant_name, mobile, dob, gender, marital_status, husband_name, "
                 "village, block, bank_account, ifsc, doc_path, status, submitted_at, decided_at, decided_by, reason_code, reason_text "
@@ -588,7 +648,10 @@ def tool_officer_get_case(officer_user, application_number):
 
 
 def tool_officer_decide_case(officer_user, application_number, decision, reason_code="", note="", acknowledge_flags=[]):
-    officer_block = _get_officer_block(officer_user)
+    authorization = _get_officer_authorization(officer_user)
+    if not authorization:
+        return {"error": "Officer account is not currently authorized."}
+    officer_block = authorization["block"]
     conn = portal.get_db(); cur = conn.cursor()
     cur.execute("SELECT id, block, dob, doc_path, status FROM applications WHERE application_no = %s", (application_number.strip(),))
     row = cur.fetchone()
@@ -638,13 +701,63 @@ def tool_officer_sign_out(officer_user):
 def mcp_jsonrpc_endpoint(endpoint_type):
     if endpoint_type not in ("applicant", "officer"):
         return jsonify({"error": "not_found"}), 404
+
+    if not _origin_allowed(request.headers.get("Origin")):
+        return jsonify({"error": "forbidden", "error_description": "Origin is not allowed"}), 403
+    if not _accepts_required_mcp_types():
+        return jsonify({
+            "error": "not_acceptable",
+            "error_description": "Accept must allow application/json and text/event-stream",
+        }), 406
+    if not request.is_json:
+        return jsonify({"error": "unsupported_media_type"}), 415
+
+    protocol_version = request.headers.get("MCP-Protocol-Version")
+    if protocol_version and protocol_version != MCP_PROTOCOL_VERSION:
+        return jsonify({
+            "error": "unsupported_protocol_version",
+            "error_description": "MCP-Protocol-Version is not supported",
+        }), 400
+
+    req_data = request.get_json(silent=True)
+    if isinstance(req_data, list):
+        return jsonify({
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "JSON-RPC batches are not supported"},
+        }), 400
+    if (
+        not isinstance(req_data, dict)
+        or req_data.get("jsonrpc") != "2.0"
+        or not isinstance(req_data.get("method"), str)
+    ):
+        return jsonify({
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid JSON-RPC request"},
+        }), 400
+    if req_data["method"] == "initialize":
+        params = req_data.get("params")
+        if (
+            not isinstance(params, dict)
+            or params.get("protocolVersion") != MCP_PROTOCOL_VERSION
+        ):
+            return jsonify({
+                "jsonrpc": "2.0",
+                "id": req_data.get("id"),
+                "error": {"code": -32600, "message": "Unsupported MCP protocol version"},
+            }), 400
+    elif protocol_version != MCP_PROTOCOL_VERSION:
+        return jsonify({
+            "error": "unsupported_protocol_version",
+            "error_description": "MCP-Protocol-Version is required and must be supported",
+        }), 400
         
     claims, err_resp = verify_mcp_auth(endpoint_type)
     if err_resp:
         return err_resp
         
     subject = claims.get("sub", "")
-    req_data = request.get_json(silent=True) or {}
     
     method = req_data.get("method", "")
     params = req_data.get("params", {})
@@ -662,7 +775,7 @@ def mcp_jsonrpc_endpoint(endpoint_type):
             "jsonrpc": "2.0",
             "id": rpc_id,
             "result": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": f"sewasetu-{endpoint_type}-mcp", "version": "1.0.0"},
                 "instructions": instructions
