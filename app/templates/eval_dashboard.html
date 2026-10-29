@@ -23,7 +23,7 @@
 
 <div class="kpi-container">
   <div class="kpi-card">
-    <div class="kpi-value">{{ pass_rate }}%</div>
+    <div class="kpi-value">{{ (pass_rate|string + '%') if pass_rate is not none else 'N/A' }}</div>
     <div class="kpi-label">Overall Pass Rate</div>
   </div>
   <div class="kpi-card">
