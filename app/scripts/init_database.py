@@ -13,7 +13,7 @@ import app as portal
 
 
 def create_local_eval_database():
-    if portal.APP_ENV == "production":
+    if portal.APP_ENV in ("production", "demo"):
         return
 
     conn = portal.get_db("postgres")
