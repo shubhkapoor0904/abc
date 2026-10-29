@@ -30,6 +30,9 @@ table.tbl td,table.tbl th{border:1px solid #ccd;padding:7px 10px;font-size:14px;
 <div class="header">
   <h1>Sewa Setu &mdash; Old Age Pension Portal</h1>
   <div class="sub">Department of Social Welfare &middot; Government of Purvanchal</div>
+  {% if demo_auth_enabled %}
+  <div class="sub"><strong>PUBLIC DEMO:</strong> synthetic identities only; verification is simulated.</div>
+  {% endif %}
 </div>
 <div class="band"></div>
 <div class="container">
