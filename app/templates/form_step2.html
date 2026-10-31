@@ -2,7 +2,9 @@
 {% block content %}
 <div class="steps"><b>Step 3 of 6:</b> Address Details</div>
 <h2>Address Details</h2>
+{% if return_to_preview %}<p class="note">Change the details you need. Your other saved details will stay as they are.</p>{% endif %}
 <form method="post">
+  {% if return_to_preview %}<input type="hidden" name="return_to_preview" value="1">{% endif %}
   <label>Village / Town</label>
   <input type="text" name="village" value="{{ data.get('village','') }}">
   <label>Block</label>
@@ -12,6 +14,6 @@
     <option {% if data.get('block')==b %}selected{% endif %}>{{ b }}</option>
     {% endfor %}
   </select>
-  <p><button class="btn" type="submit">Save &amp; Continue</button></p>
+  <p><button class="btn" type="submit">{% if return_to_preview %}Save changes &amp; return to preview{% else %}Save &amp; Continue{% endif %}</button></p>
 </form>
 {% endblock %}
