@@ -38,7 +38,12 @@ SLA_DAYS = config.getint("pension", "sla_days")
 
 
 def process_approvals():
-    dbname = os.environ.get("SEWASETU_DB_NAME") or config.get("database", "name")
+    if portal.APP_ENV in ("production", "demo"):
+        # Scheduled work must always target the operational database. In these
+        # environments the evaluation database is never a valid target.
+        dbname = "sewasetu"
+    else:
+        dbname = os.environ.get("SEWASETU_DB_NAME") or config.get("database", "name")
     conn = database.connect(config, dbname)
     cur = conn.cursor()
     curr_time = now_ist()
