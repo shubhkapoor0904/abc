@@ -1679,6 +1679,38 @@ class TestSyntheticDemoMode(unittest.TestCase):
         ))
         mock_conn.commit.assert_called_once()
 
+    def test_future_dated_demo_otp_does_not_block_new_request(self):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value = mock_cur
+        now = portal.now_ist()
+        mock_cur.fetchone.side_effect = [
+            (1,),
+            (now + timedelta(hours=6),),
+            (0,),
+        ]
+
+        with patch.object(portal, "DEMO_AUTH_ENABLED", True), \
+             patch.object(portal, "DEMO_ALLOWED_MOBILES", frozenset({"0000000001"})), \
+             patch.object(portal, "DEMO_OTP_CODE", "246810"), \
+             patch.object(portal, "now_ist", return_value=now), \
+             patch.object(portal, "get_db", return_value=mock_conn), \
+             patch.object(portal, "send_sms") as send_sms:
+            code = portal.issue_otp("0000000001")
+
+        self.assertEqual(code, "246810")
+        send_sms.assert_not_called()
+        self.assertTrue(any(
+            "INSERT INTO otps" in call.args[0]
+            for call in mock_cur.execute.call_args_list
+        ))
+        hourly_query = next(
+            call for call in mock_cur.execute.call_args_list
+            if "SELECT count(*) FROM otps" in call.args[0]
+        )
+        self.assertIn("created_at <= %s", hourly_query.args[0])
+        self.assertEqual(hourly_query.args[1][2], now)
+
     def test_demo_otp_hourly_issue_limit_is_enforced(self):
         mock_conn = MagicMock()
         mock_cur = MagicMock()
