@@ -146,7 +146,7 @@ The authorization server uses the configured public base URL as its issuer. For 
 | `POST /mcp/applicant` | OAuth bearer token with citizen role | Applicant Streamable HTTP MCP endpoint. Supports JSON-RPC `initialize`, `tools/list`, `tools/call`, and `notifications/initialized`. |
 | `POST /mcp/officer` | OAuth bearer token with officer role and current officer authorization | Officer Streamable HTTP MCP endpoint. Officer records and decisions are limited by assigned block unless the account has the explicit superadmin role. |
 
-Both endpoints use MCP protocol version `2025-11-25`. Clients send JSON-RPC requests with `Content-Type: application/json`, an `Accept` header that allows both `application/json` and `text/event-stream`, and the bearer token in `Authorization`. After initialization, clients should include `MCP-Protocol-Version: 2025-11-25`. A browser `GET` request is not an MCP protocol check; use an authenticated MCP client and POST requests.
+Both endpoints use MCP protocol version `2025-11-25`. Clients send JSON-RPC requests with `Content-Type: application/json`, an `Accept` header that allows both `application/json` and `text/event-stream`, and the bearer token in `Authorization`. After initialization, clients should include `MCP-Protocol-Version: 2025-11-25`. Opening either endpoint in a browser displays connection instructions; it does not initialize an MCP session or list tools. Use an OAuth-capable MCP client that sends authenticated POST requests.
 
 Applicant tools:
 
