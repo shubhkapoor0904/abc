@@ -608,6 +608,7 @@ def verify_otp(mobile, code):
     conn = get_db()
     cur = conn.cursor()
     if DEMO_AUTH_ENABLED:
+        issued_at = now_ist()
         cur.execute(
             "SELECT 1 FROM applications WHERE mobile = %s LIMIT 1",
             (mobile,),
@@ -670,6 +671,7 @@ def issue_otp(mobile):
         raise PermissionError("This synthetic identity is not enabled for the demo.")
     # Demo codes are simulated and accepted only for the reserved allowlist.
     code = DEMO_OTP_CODE if DEMO_AUTH_ENABLED else str(secrets.randbelow(900000) + 100000)
+    issued_at = now_ist()
     conn = get_db()
     cur = conn.cursor()
     if DEMO_AUTH_ENABLED:
@@ -686,14 +688,18 @@ def issue_otp(mobile):
             (mobile,),
         )
         latest = cur.fetchone()
-        if latest and (now_ist() - latest[0]).total_seconds() < OTP_RESEND_COOLDOWN:
+        elapsed = (issued_at - latest[0]).total_seconds() if latest else None
+        # Old rows may be ahead of this worker's clock after a deployment or
+        # timezone change. They are not recent requests and must not lock the
+        # demo identity out indefinitely.
+        if elapsed is not None and 0 <= elapsed < OTP_RESEND_COOLDOWN:
             write_audit(cur, None, "DEMO_OTP_THROTTLED", "demo-auth:" + mobile, "cooldown")
             conn.commit()
             cur.close(); conn.close()
             raise RuntimeError("Please wait before requesting another demo verification code.")
         cur.execute(
-            "SELECT count(*) FROM otps WHERE mobile = %s AND created_at > %s",
-            (mobile, now_ist() - timedelta(hours=1)),
+            "SELECT count(*) FROM otps WHERE mobile = %s AND created_at > %s AND created_at <= %s",
+            (mobile, issued_at - timedelta(hours=1), issued_at),
         )
         if cur.fetchone()[0] >= 5:
             write_audit(cur, None, "DEMO_OTP_THROTTLED", "demo-auth:" + mobile, "hourly limit")
@@ -703,7 +709,7 @@ def issue_otp(mobile):
     # Invalidate any previous active OTPs for this number so only the latest is valid
     cur.execute("UPDATE otps SET invalidated = TRUE WHERE mobile = %s AND invalidated = FALSE", (mobile,))
     cur.execute("INSERT INTO otps (mobile, code, created_at) VALUES (%s, %s, %s)",
-                (mobile, code, now_ist()))
+                (mobile, code, issued_at))
     if DEMO_AUTH_ENABLED:
         write_audit(cur, None, "DEMO_OTP_ISSUED", "demo-auth:" + mobile)
     conn.commit()
