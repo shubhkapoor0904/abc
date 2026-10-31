@@ -346,6 +346,26 @@ class TestUploadValidationAndSecurity(unittest.TestCase):
                 )
             )
 
+    def test_upload_writer_rejects_canonical_symlink_escape_without_open(self):
+        """A canonicalized link escape is rejected even where symlinks cannot be created."""
+        with tempfile.TemporaryDirectory() as upload_dir:
+            candidate = os.path.join(upload_dir, "linked.jpg")
+            outside_file = os.path.join(os.path.dirname(upload_dir), "outside.jpg")
+            realpath = os.path.realpath
+
+            def resolve_path(path):
+                absolute = os.path.abspath(path)
+                if os.path.normcase(absolute) == os.path.normcase(os.path.abspath(upload_dir)):
+                    return realpath(absolute)
+                return outside_file
+
+            with patch("os.path.realpath", side_effect=resolve_path), \
+                 patch("os.open") as open_file:
+                with self.assertRaisesRegex(ValueError, "Invalid filename path"):
+                    portal.write_upload_file(upload_dir, candidate, b"proof")
+
+            open_file.assert_not_called()
+
     def test_upload_writer_does_not_follow_symlink_or_overwrite(self):
         """Upload creation fails closed for symlinks and pre-existing files."""
         with tempfile.TemporaryDirectory() as parent:
@@ -377,6 +397,41 @@ class TestUploadValidationAndSecurity(unittest.TestCase):
             self.assertTrue(portal.is_safe_upload_path(upload_dir, written))
             with open(written, "rb") as source:
                 self.assertEqual(source.read(), b"synthetic proof")
+
+    def test_upload_writer_never_overwrites_an_existing_regular_file(self):
+        with tempfile.TemporaryDirectory() as upload_dir:
+            existing = os.path.join(upload_dir, "proof.jpg")
+            with open(existing, "wb") as target:
+                target.write(b"original")
+
+            with self.assertRaises(FileExistsError):
+                portal.write_upload_file(upload_dir, existing, b"replacement")
+
+            with open(existing, "rb") as source:
+                self.assertEqual(source.read(), b"original")
+
+    def test_upload_writer_requests_exclusive_nofollow_creation(self):
+        with tempfile.TemporaryDirectory() as upload_dir, \
+             patch("os.open", return_value=123) as open_file, \
+             patch("os.fdopen") as fdopen:
+            portal.write_upload_file(
+                upload_dir, os.path.join(upload_dir, "proof.jpg"), b"content"
+            )
+
+        flags = open_file.call_args.args[1]
+        self.assertTrue(flags & os.O_EXCL)
+        if hasattr(os, "O_NOFOLLOW"):
+            self.assertTrue(flags & os.O_NOFOLLOW)
+        fdopen.assert_called_once_with(123, "wb")
+
+    def test_mcp_rejects_malformed_base64_before_upload_audit(self):
+        with patch.object(portal, "audit_demo_upload") as audit_upload:
+            result = mcp.tool_attach_age_proof(
+                "0000000001", "%%%not-base64%%%", "proof.jpg"
+            )
+
+        self.assertEqual(result, {"error": "Invalid base64 encoding."})
+        audit_upload.assert_not_called()
 
     def test_mcp_attach_age_proof_rejects_unsafe_path_before_file_open(self):
         """Verify tool_attach_age_proof rejects invalid paths before opening or writing any file."""
@@ -610,6 +665,75 @@ class TestDatabaseIsolation(unittest.TestCase):
                 eval_harness.ensure_eval_db()
             self.assertIn("CRITICAL SAFETY VIOLATION", str(ctx.exception))
             self.assertIn("sewasetu_eval", str(ctx.exception))
+
+    def test_operational_and_evaluation_urls_are_routed_to_separate_databases(self):
+        with patch.dict(os.environ, {
+            "APP_ENV": "production",
+            "DATABASE_URL": "postgresql://portal:secret@primary.example/sewasetu?sslmode=disable",
+            "EVAL_DATABASE_URL": "postgresql://portal:secret@evaluation.example/sewasetu_eval?sslmode=disable",
+        }, clear=True), \
+             patch.object(database.psycopg2, "connect") as connect:
+            database.connect(portal.config, "sewasetu")
+            database.connect(portal.config, "sewasetu_eval")
+
+        primary_dsn = connect.call_args_list[0].args[0]
+        eval_dsn = connect.call_args_list[1].args[0]
+        self.assertIn("@primary.example/sewasetu?", primary_dsn)
+        self.assertIn("@evaluation.example/sewasetu_eval?", eval_dsn)
+        self.assertIn("sslmode=require", primary_dsn)
+        self.assertIn("sslmode=require", eval_dsn)
+
+    def test_portal_database_helpers_select_operational_vs_evaluation_db(self):
+        with patch.dict(os.environ, {}, clear=True), \
+             patch.object(portal.database, "connect") as connect:
+            portal.get_db()
+            portal.get_eval_db()
+
+        self.assertEqual(
+            [call.args[1] for call in connect.call_args_list],
+            ["sewasetu", "sewasetu_eval"],
+        )
+
+    def test_applicant_mcp_queries_use_the_authenticated_subject_as_owner(self):
+        portal.app.config["TESTING"] = True
+        auth_conn, tool_conn = MagicMock(), MagicMock()
+        auth_cur, tool_cur = MagicMock(), MagicMock()
+        auth_conn.cursor.return_value = auth_cur
+        tool_conn.cursor.return_value = tool_cur
+        auth_cur.fetchone.return_value = None
+        tool_cur.fetchall.return_value = []
+        with portal.app.test_client() as client, \
+             patch.object(
+                 mcp.portal_oauth,
+                 "verify_token",
+                 return_value={
+                     "sub": "citizen:0000000001",
+                     "role": "citizen",
+                     "iat": 1,
+                 },
+             ), \
+             patch.object(portal, "get_db", side_effect=[auth_conn, tool_conn]):
+            client.environ_base["HTTP_ACCEPT"] = "application/json, text/event-stream"
+            client.environ_base["HTTP_MCP_PROTOCOL_VERSION"] = mcp.MCP_PROTOCOL_VERSION
+            response = client.post(
+                "/mcp/applicant",
+                headers={"Authorization": "Bearer citizen-token"},
+                json={
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {
+                        "name": "get_my_applications",
+                        "arguments": {
+                            "mobile": "0000000002",
+                            "application_number": "DEMO-SSP-0002",
+                        },
+                    },
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        query, params = tool_cur.execute.call_args.args
+        self.assertIn("WHERE mobile = %s AND application_no = %s", query)
+        self.assertEqual(params, ("0000000001", "DEMO-SSP-0002"))
 
 
 class TestDeploymentReadiness(unittest.TestCase):
