@@ -94,6 +94,7 @@ SYNTHETIC_DEMO_MOBILES = frozenset({
 def validate_runtime_configuration():
     env = os.environ
     app_env = env.get("APP_ENV", "development").lower()
+    app_component = env.get("APP_COMPONENT", "web").lower()
     demo_auth_enabled = env.get("DEMO_AUTH_ENABLED", "").lower() == "true"
 
     if app_env == "production":
@@ -102,12 +103,14 @@ def validate_runtime_configuration():
         required = [
             "DATABASE_URL",
             "SECRET_KEY",
+            "CRON_SECRET",
             "TWILIO_ACCOUNT_SID",
             "TWILIO_AUTH_TOKEN",
             "TWILIO_FROM_NUMBER",
         ]
-        if APP_COMPONENT != "scheduler":
+        if app_component != "scheduler":
             required.extend((
+                "EVAL_DATABASE_URL",
                 "ADMIN_PASSWORD",
                 "OFFICER_SONARI_PASSWORD",
                 "OFFICER_RAJAPARA_PASSWORD",
@@ -122,17 +125,44 @@ def validate_runtime_configuration():
                 "Missing required production environment variables: "
                 + ", ".join(missing)
             )
+        if len(env["SECRET_KEY"]) < 32 or len(env["CRON_SECRET"]) < 32:
+            raise RuntimeError(
+                "Production SECRET_KEY and CRON_SECRET must be at least 32 characters."
+            )
+        if app_component != "scheduler" and any(
+            len(env[name]) < 12
+            for name in (
+                "ADMIN_PASSWORD", "OFFICER_SONARI_PASSWORD",
+                "OFFICER_RAJAPARA_PASSWORD", "OFFICER_DHEMAJI_PASSWORD",
+                "OFFICER_BORGAON_PASSWORD", "OFFICER_NAMTI_PASSWORD",
+                "OFFICER_KHELUA_PASSWORD",
+            )
+        ):
+            raise RuntimeError(
+                "Production admin and officer passwords must be at least 12 characters."
+            )
         if env.get("DEV_MODE", "").lower() in ("1", "true", "yes"):
             raise RuntimeError("DEV_MODE must be disabled in production.")
         if env.get("SMS_PROVIDER", "").lower() != "twilio":
             raise RuntimeError("SMS_PROVIDER must be 'twilio' in production.")
 
-        if APP_COMPONENT != "scheduler":
+        if app_component != "scheduler":
             public_url = env.get("PUBLIC_BASE_URL") or env.get(
                 "RENDER_EXTERNAL_URL", ""
             )
             if not public_url.startswith("https://"):
                 raise RuntimeError("Production PUBLIC_BASE_URL must use HTTPS.")
+            evaluation = urlsplit(env["EVAL_DATABASE_URL"])
+            if (
+                evaluation.scheme not in ("postgres", "postgresql")
+                or evaluation.path != "/sewasetu_eval"
+            ):
+                raise RuntimeError(
+                    "Production EVAL_DATABASE_URL must target sewasetu_eval."
+                )
+        primary = urlsplit(env["DATABASE_URL"])
+        if primary.scheme not in ("postgres", "postgresql") or primary.path != "/sewasetu":
+            raise RuntimeError("Production DATABASE_URL must target the sewasetu database.")
         return
 
     if demo_auth_enabled and app_env != "demo":
@@ -410,15 +440,39 @@ def sanitize_filename(filename, fallback="document.jpg"):
 
 
 def is_safe_upload_path(base_dir, candidate_path):
-    """Validate that candidate_path is safely contained within base_dir using os.path.commonpath().
-    Rejects sibling paths sharing textual prefix, path traversal escapes, and handles ValueError safely.
-    """
+    """Validate containment after resolving traversal and any existing symlinks."""
     try:
-        resolved_base = os.path.abspath(base_dir)
-        resolved_candidate = os.path.abspath(candidate_path)
-        return os.path.commonpath([resolved_base, resolved_candidate]) == resolved_base
-    except (ValueError, TypeError):
+        resolved_base = os.path.realpath(os.path.abspath(base_dir))
+        resolved_candidate = os.path.realpath(os.path.abspath(candidate_path))
+        common = os.path.commonpath([resolved_base, resolved_candidate])
+        return os.path.normcase(common) == os.path.normcase(resolved_base)
+    except (OSError, ValueError, TypeError):
         return False
+
+
+def write_upload_file(base_dir, candidate_path, content):
+    """Create a new upload without following a final-component symlink or overwriting."""
+    os.makedirs(base_dir, exist_ok=True)
+    if not is_safe_upload_path(base_dir, candidate_path):
+        raise ValueError("Invalid filename path.")
+
+    resolved_base = os.path.realpath(os.path.abspath(base_dir))
+    resolved_path = os.path.realpath(os.path.abspath(candidate_path))
+    relative_path = os.path.relpath(resolved_path, resolved_base)
+    if os.path.dirname(relative_path) not in ("", "."):
+        raise ValueError("Invalid filename path.")
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    file_fd = os.open(resolved_path, flags, 0o600)
+    try:
+        with os.fdopen(file_fd, "wb") as out:
+            file_fd = None
+            out.write(content)
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+    return resolved_path
 
 
 def verify_file_magic(content, filename):
@@ -839,10 +893,6 @@ def apply():
         if len(mobile) != 10 or not mobile.isdigit():
             flash("Please enter a valid 10-digit mobile number.")
             return render_template("apply.html", captcha_q=make_captcha())
-        if DEMO_AUTH_ENABLED and mobile not in DEMO_ALLOWED_MOBILES:
-            flash("This synthetic identity is not enabled for the demo.")
-            return render_template("apply.html", captcha_q=make_captcha(),
-                                   demo_auth_enabled=True)
         try:
             issue_otp(mobile)
         except (RuntimeError, PermissionError) as exc:
@@ -976,12 +1026,14 @@ def upload_mcp():
     if request.method == "POST":
         f = request.files.get("document")
         if not f or f.filename == "":
+            cur.close(); conn.close()
             flash("Please choose a file to upload.")
             return render_template("upload_mcp.html", token=token, mobile=mobile)
         content = f.read()
         safe_name = sanitize_filename(f.filename)
         valid_magic, magic_err = verify_file_magic(content, safe_name)
         if not valid_magic:
+            cur.close(); conn.close()
             flash(magic_err)
             return render_template("upload_mcp.html", token=token, mobile=mobile)
 
@@ -996,10 +1048,15 @@ def upload_mcp():
             saved_filename = f"{mobile}_mcp_{secrets.token_hex(4)}_{safe_name}"
             full_path = os.path.abspath(os.path.join(UPLOAD_DIR, saved_filename))
             if not is_safe_upload_path(UPLOAD_DIR, full_path):
+                conn.rollback(); cur.close(); conn.close()
                 flash("Invalid filename path.")
                 return render_template("upload_mcp.html", token=token, mobile=mobile)
-            with open(full_path, "wb") as out:
-                out.write(content)
+            try:
+                full_path = write_upload_file(UPLOAD_DIR, full_path, content)
+            except (OSError, ValueError):
+                conn.rollback(); cur.close(); conn.close()
+                flash("Unable to safely store the uploaded document.")
+                return render_template("upload_mcp.html", token=token, mobile=mobile)
             cur.execute("SELECT fields FROM applicant_drafts WHERE mobile = %s", (mobile,))
             drow = cur.fetchone()
             fields = drow[0] if drow and drow[0] else {}
@@ -1059,13 +1116,18 @@ def upload():
             session["document_validation_only"] = True
         else:
             os.makedirs(UPLOAD_DIR, exist_ok=True)
-            filename = "%s_%s" % (session["verified_mobile"], safe_name)
+            filename = "%s_%s_%s" % (
+                session["verified_mobile"], secrets.token_hex(8), safe_name
+            )
             path = os.path.abspath(os.path.join(UPLOAD_DIR, filename))
             if not is_safe_upload_path(UPLOAD_DIR, path):
                 flash("Invalid filename path.")
                 return render_template("upload.html")
-            with open(path, "wb") as out:
-                out.write(content)
+            try:
+                path = write_upload_file(UPLOAD_DIR, path, content)
+            except (OSError, ValueError):
+                flash("Unable to safely store the uploaded document.")
+                return render_template("upload.html")
             session["doc_path"] = path
         return redirect(url_for("declaration"))
     return render_template("upload.html",
