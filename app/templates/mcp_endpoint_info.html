@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="steps"><b>Sewa Setu MCP endpoint</b></div>
+<h2>{{ "Applicant" if endpoint_type == "applicant" else "Officer" }} MCP</h2>
+<p>This address is an MCP service endpoint, not a browser application page. The route is reachable.</p>
+<table class="tbl" style="max-width:720px">
+  <tr><th>Endpoint</th><td><code>{{ endpoint_url }}</code></td></tr>
+  <tr><th>Transport</th><td>Streamable HTTP</td></tr>
+  <tr><th>Request method</th><td><code>POST</code> with a JSON-RPC request</td></tr>
+  <tr><th>Protocol version</th><td><code>{{ protocol_version }}</code></td></tr>
+  <tr><th>Authentication</th><td>OAuth bearer token required</td></tr>
+</table>
+<p class="note">Connect with an OAuth-capable MCP client. A browser visit only opens this information page; it does not initialize an MCP session or list tools.</p>
+{% endblock %}
