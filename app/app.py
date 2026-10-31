@@ -1108,19 +1108,55 @@ def form_step(step):
     if step not in (1, 2, 3):
         abort(404)
     if request.method == "POST":
-        data = session.get("form_data", {})
+        data = dict(session.get("form_data", {}))
         for k, v in request.form.items():
             if k != "return_to_preview":
                 data[k] = v
         session["form_data"] = data
+        save_applicant_draft(session["verified_mobile"], data)
         if request.form.get("return_to_preview") == "1":
             return redirect(url_for("declaration"))
         if step < 3:
             return redirect(url_for("form_step", step=step + 1))
         return redirect(url_for("upload"))
+    if step == 1 and not session.get("form_data"):
+        saved_draft = load_applicant_draft(session["verified_mobile"])
+        if saved_draft:
+            session["form_data"] = saved_draft
     return render_template("form_step%d.html" % step,
                            data=session.get("form_data", {}), blocks=BLOCKS,
                            return_to_preview=request.args.get("return_to_preview") == "1")
+
+
+def save_applicant_draft(mobile, fields):
+    """Persist web form details so an applicant can resume and admins can review drafts."""
+    import json
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        """INSERT INTO applicant_drafts (mobile, fields, updated_at)
+           VALUES (%s, %s, %s)
+           ON CONFLICT (mobile) DO UPDATE
+           SET fields = EXCLUDED.fields, updated_at = EXCLUDED.updated_at""",
+        (mobile, json.dumps(fields), now_ist()),
+    )
+    conn.commit()
+    cur.close(); conn.close()
+
+
+def load_applicant_draft(mobile):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT fields FROM applicant_drafts WHERE mobile = %s", (mobile,))
+    row = cur.fetchone()
+    cur.close(); conn.close()
+    if not row or not row[0]:
+        return {}
+    if isinstance(row[0], str):
+        import json
+        return json.loads(row[0])
+    return row[0]
 
 
 @app.route("/upload", methods=["GET", "POST"])
@@ -1196,6 +1232,11 @@ def handle_submission():
             return redirect(url_for("index"))
 
     app_no = result
+    draft_conn = get_db()
+    draft_cur = draft_conn.cursor()
+    draft_cur.execute("DELETE FROM applicant_drafts WHERE mobile = %s", (mobile,))
+    draft_conn.commit()
+    draft_cur.close(); draft_conn.close()
     session.pop("form_data", None)
     session.pop("doc_path", None)
     session.pop("verified_mobile", None)
@@ -1426,9 +1467,24 @@ def admin_dashboard():
     cur.execute("SELECT block, count(*) FROM applications WHERE status = 'PENDING' "
                 "GROUP BY block ORDER BY count(*) DESC")
     by_block = cur.fetchall()
+    officer_block = session.get("officer_block")
+    if officer_block:
+        cur.execute(
+            """SELECT mobile, fields->>'applicant_name', fields->>'block', updated_at
+               FROM applicant_drafts WHERE fields->>'block' = %s
+               ORDER BY updated_at DESC LIMIT 50""",
+            (officer_block,),
+        )
+    else:
+        cur.execute(
+            """SELECT mobile, fields->>'applicant_name', fields->>'block', updated_at
+               FROM applicant_drafts ORDER BY updated_at DESC LIMIT 50"""
+        )
+    drafts = cur.fetchall()
     cur.close(); conn.close()
     return render_template("admin_dashboard.html", by_status=by_status,
-                           overdue=overdue, by_block=by_block, sla=SLA_DAYS)
+                           overdue=overdue, by_block=by_block, sla=SLA_DAYS,
+                           drafts=drafts)
 
 
 @app.route("/admin/applications")
