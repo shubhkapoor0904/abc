@@ -20,9 +20,9 @@
   <tr><th>Age Proof Document</th><td>{{ doc_name or '-' }}</td></tr>
 </table>
 <p class="note">Need to change something?
-  <a href="/form/1">Personal details</a> &middot;
-  <a href="/form/2">Address</a> &middot;
-  <a href="/form/3">Bank details</a> &middot;
+  <a href="{{ url_for('form_step', step=1, return_to_preview=1) }}">Personal details</a> &middot;
+  <a href="{{ url_for('form_step', step=2, return_to_preview=1) }}">Address</a> &middot;
+  <a href="{{ url_for('form_step', step=3, return_to_preview=1) }}">Bank details</a> &middot;
   <a href="/upload">Document</a></p>
 {% if validation_only %}
 <p class="note">You may review the synthetic form, but this deployment does not retain uploaded documents or accept submissions.</p>
