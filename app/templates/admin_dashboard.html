@@ -23,4 +23,23 @@
 <tr><td>{{ b }}</td><td style="text-align:right">{{ c }}</td></tr>
 {% endfor %}
 </table>
+
+<h3>Applicant Drafts (Not Submitted)</h3>
+<p class="note">These applicants have saved form details. They are not submitted applications and are not included in application status totals.</p>
+{% if drafts %}
+<table class="tbl">
+  <tr><th>Applicant</th><th>Mobile</th><th>Block</th><th>Last Saved</th><th>Status</th></tr>
+  {% for mobile, applicant_name, block, updated_at in drafts %}
+  <tr>
+    <td>{{ applicant_name or 'Details not yet entered' }}</td>
+    <td>{{ mobile }}</td>
+    <td>{{ block or 'Not selected' }}</td>
+    <td>{{ updated_at or '-' }}</td>
+    <td>Draft</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No applicant drafts yet.</p>
+{% endif %}
 {% endblock %}
