@@ -14,6 +14,7 @@ import os
 import sys
 import base64
 import io
+import json
 import tempfile
 import unittest
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -1535,7 +1536,127 @@ DEMO_ENV = {
 }
 
 
+class TestApplicantDraftVisibility(unittest.TestCase):
+    def test_saved_web_draft_is_visible_on_admin_dashboard(self):
+        portal.app.config["TESTING"] = True
+        portal.app.config["SECRET_KEY"] = "test-secret"
+        draft_conn = MagicMock()
+        draft_cur = MagicMock()
+        draft_conn.cursor.return_value = draft_cur
+        fields = {
+            "applicant_name": "Synthetic Applicant",
+            "dob": "20/09/1950",
+            "village": "Leharpur",
+            "block": "Rajapara",
+            "bank_account": "111122223333",
+            "ifsc": "SBIN0000001",
+        }
+        with portal.app.test_client() as client, \
+             patch.object(portal, "get_db", return_value=draft_conn):
+            with client.session_transaction() as sess:
+                sess["verified_mobile"] = "0000000001"
+
+            saved = client.post("/form/1", data=fields)
+
+        self.assertEqual(saved.status_code, 302)
+        save_query, save_params = draft_cur.execute.call_args.args
+        self.assertIn("INSERT INTO applicant_drafts", save_query)
+        self.assertEqual(save_params[0], "0000000001")
+        self.assertEqual(json.loads(save_params[1]), fields)
+        self.assertNotIn("doc_path", save_query)
+        draft_conn.commit.assert_called_once()
+
+        dashboard_conn = MagicMock()
+        dashboard_cur = MagicMock()
+        dashboard_conn.cursor.return_value = dashboard_cur
+        dashboard_cur.fetchall.side_effect = [
+            [], [],
+            [("0000000001", "Synthetic Applicant", "Rajapara", portal.now_ist())],
+        ]
+        dashboard_cur.fetchone.return_value = (0,)
+        with portal.app.test_client() as client, \
+             patch.object(portal, "get_db", return_value=dashboard_conn):
+            with client.session_transaction() as sess:
+                sess["admin"] = True
+                sess["officer_block"] = None
+            response = client.get("/admin/dashboard")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Applicant Drafts (Not Submitted)", response.data)
+        self.assertIn(b"Synthetic Applicant", response.data)
+        self.assertIn(b"0000000001", response.data)
+        self.assertIn(b"Draft", response.data)
+        self.assertNotIn(b"111122223333", response.data)
+
+    def test_applicant_can_resume_a_saved_draft(self):
+        portal.app.config["TESTING"] = True
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value = mock_cur
+        mock_cur.fetchone.return_value = ({"applicant_name": "Synthetic Applicant"},)
+        with portal.app.test_client() as client, \
+             patch.object(portal, "get_db", return_value=mock_conn):
+            with client.session_transaction() as sess:
+                sess["verified_mobile"] = "0000000001"
+            response = client.get("/form/1")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"value=\"Synthetic Applicant\"", response.data)
+
+
 class TestSyntheticDemoMode(unittest.TestCase):
+    def test_preview_edit_updates_one_section_and_preserves_other_details(self):
+        portal.app.config["TESTING"] = True
+        portal.app.config["SECRET_KEY"] = "test-secret"
+        original = {
+            "applicant_name": "Synthetic Applicant",
+            "dob": "20/09/1950",
+            "gender": "Female",
+            "marital_status": "Married",
+            "village": "Leharpur",
+            "block": "Rajapara",
+            "bank_account": "111122223333",
+            "ifsc": "SBIN0000001",
+        }
+        with portal.app.test_client() as client, \
+             patch.object(portal, "UPLOAD_STORAGE_MODE", "validation_only"), \
+             patch.object(portal, "save_applicant_draft"), \
+             patch.object(portal, "validate_application", return_value=([], [])):
+            with client.session_transaction() as sess:
+                sess["verified_mobile"] = "0000000001"
+                sess["form_data"] = dict(original)
+                sess["document_validation_only"] = True
+
+            edit_page = client.get("/form/3?return_to_preview=1")
+            self.assertEqual(edit_page.status_code, 200)
+            self.assertIn(b"value=\"111122223333\"", edit_page.data)
+            self.assertIn(b"value=\"SBIN0000001\"", edit_page.data)
+            self.assertIn(b"Save changes &amp; return to preview", edit_page.data)
+
+            saved = client.post(
+                "/form/3?return_to_preview=1",
+                data={
+                    "return_to_preview": "1",
+                    "bank_account": "444455556666",
+                    "ifsc": "SBIN0000002",
+                },
+            )
+            self.assertEqual(saved.status_code, 302)
+            self.assertTrue(saved.headers["Location"].endswith("/declaration"))
+            preview = client.get(saved.headers["Location"])
+
+            with client.session_transaction() as sess:
+                updated = sess["form_data"]
+
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(updated["bank_account"], "444455556666")
+        self.assertEqual(updated["ifsc"], "SBIN0000002")
+        for key in ("applicant_name", "dob", "gender", "marital_status", "village", "block"):
+            self.assertEqual(updated[key], original[key])
+            self.assertIn(original[key].encode(), preview.data)
+        self.assertIn(b"444455556666", preview.data)
+        self.assertIn(b"SBIN0000002", preview.data)
+
     def test_demo_mode_configuration_is_explicit_and_validated(self):
         with patch.dict(os.environ, DEMO_ENV, clear=True):
             portal.validate_runtime_configuration()
@@ -1818,6 +1939,7 @@ class TestSyntheticDemoMode(unittest.TestCase):
              patch.object(portal, "DEMO_OTP_CODE", "246810"), \
              patch.object(portal, "deadline_remaining", return_value=24), \
              patch.object(portal, "get_db", return_value=mock_conn), \
+             patch.object(portal, "load_applicant_draft", return_value={}), \
              patch.object(portal, "UPLOAD_STORAGE_MODE", "validation_only"), \
              patch.object(portal, "UPLOAD_DIR", upload_dir), \
              patch.object(portal, "audit_demo_upload") as audit_upload:
