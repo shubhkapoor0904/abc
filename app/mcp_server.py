@@ -702,13 +702,34 @@ def tool_officer_sign_out(officer_user):
 # JSON-RPC 2.0 HANDLER ROUTE
 # ---------------------------------------------------------------------------
 
-@mcp_bp.route("/mcp/<endpoint_type>", methods=["POST"])
+@mcp_bp.route("/mcp/<endpoint_type>", methods=["GET", "POST"])
 def mcp_jsonrpc_endpoint(endpoint_type):
     if endpoint_type not in ("applicant", "officer"):
         return jsonify({"error": "not_found"}), 404
 
     if not _origin_allowed(request.headers.get("Origin")):
         return jsonify({"error": "forbidden", "error_description": "Origin is not allowed"}), 403
+
+    if request.method == "GET":
+        accept_values = {
+            value.partition(";")[0].strip().lower()
+            for value in request.headers.get("Accept", "").split(",")
+        }
+        if "text/event-stream" in accept_values:
+            return make_response(jsonify({
+                "error": "method_not_allowed",
+                "error_description": (
+                    "This stateless MCP endpoint does not open an unsolicited event stream. "
+                    "Send authenticated JSON-RPC requests with HTTP POST."
+                ),
+            }), 405)
+        return portal.render_template(
+            "mcp_endpoint_info.html",
+            endpoint_type=endpoint_type,
+            endpoint_url=request.base_url,
+            protocol_version=MCP_PROTOCOL_VERSION,
+        )
+
     if not _accepts_required_mcp_types():
         return jsonify({
             "error": "not_acceptable",
