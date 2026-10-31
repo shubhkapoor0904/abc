@@ -15,6 +15,8 @@ import secrets
 import hashlib
 import hmac
 import configparser
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit
@@ -57,6 +59,7 @@ UPLOAD_STORAGE_MODE = os.environ.get(
     "UPLOAD_STORAGE_MODE",
     "validation_only" if APP_ENV == "demo" else "local",
 ).lower()
+_evaluation_sms_suppressed = ContextVar("evaluation_sms_suppressed", default=False)
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or config.get("app", "secret_key")
@@ -145,6 +148,9 @@ def validate_runtime_configuration():
             raise RuntimeError("DEV_MODE must be disabled in production.")
         if env.get("SMS_PROVIDER", "").lower() != "twilio":
             raise RuntimeError("SMS_PROVIDER must be 'twilio' in production.")
+        upload_mode = env.get("UPLOAD_STORAGE_MODE", "local").lower()
+        if upload_mode != "validation_only":
+            raise RuntimeError("Production requires UPLOAD_STORAGE_MODE=validation_only.")
 
         if app_component != "scheduler":
             public_url = env.get("PUBLIC_BASE_URL") or env.get(
@@ -253,6 +259,8 @@ def hash_password(p):
 
 
 def send_sms(mobile, text):
+    if _evaluation_sms_suppressed.get():
+        return {"status": "suppressed", "reason": "evaluation run"}
     if APP_ENV == "demo":
         raise RuntimeError("SMS delivery is unavailable in simulated demo mode.")
     if SMS_PROVIDER == "twilio":
@@ -281,6 +289,16 @@ def send_sms(mobile, text):
         return response.json()
 
     raise RuntimeError("No permitted SMS provider is configured.")
+
+
+@contextmanager
+def suppress_sms_for_evaluation():
+    """Prevent evaluation fixtures from sending real SMS notifications."""
+    token = _evaluation_sms_suppressed.set(True)
+    try:
+        yield
+    finally:
+        _evaluation_sms_suppressed.reset(token)
 
 
 def deadline_remaining():
@@ -695,9 +713,9 @@ def issue_otp(mobile):
     return code
 
 
-def init_db_schema():
+def init_db_schema(database_name=None):
     """Ensure database schema is up-to-date and seed officer accounts."""
-    conn = get_db()
+    conn = get_db(database_name)
     cur = conn.cursor()
     try:
         cur.execute("ALTER TABLE applications ADD COLUMN IF NOT EXISTS reason_code VARCHAR(50);")
@@ -1516,7 +1534,14 @@ def eval_dashboard():
     runs = []
     total_runs = len(rows)
     passed_runs = 0
+    total_assertions = 0
+    passed_assertions = 0
     cat_counts = {}
+    public_assertion_keys = {
+        "app_count", "app_status", "reason_code", "decided_by", "audit_action",
+        "eligibility_refused", "submission_blocked", "pilot_refusal",
+        "days_waiting", "days_until_auto", "withdrawn_count", "new_pending_count",
+    }
 
     for r in rows:
         run_id, persona_id, category, status, transcript, db_checks, error_msg, executed_at = r
@@ -1529,17 +1554,40 @@ def eval_dashboard():
         if status == "PASS":
             cat_counts[category]["pass"] += 1
 
+        safe_checks = {}
+        for key, check in (db_checks or {}).items():
+            if (
+                key in public_assertion_keys
+                and isinstance(check, dict)
+                and isinstance(check.get("passed"), bool)
+                and all(
+                    value is None or isinstance(value, (str, int, float, bool))
+                    for value in (check.get("expected"), check.get("actual"))
+                )
+            ):
+                safe_checks[key] = {
+                    "expected": check.get("expected"),
+                    "actual": check.get("actual"),
+                    "passed": check["passed"],
+                }
+                total_assertions += 1
+                passed_assertions += int(check["passed"])
+            elif key in public_assertion_keys and isinstance(check, str):
+                # Legacy rows contain only an opaque comparison string, so they
+                # cannot contribute to a verified assertion count.
+                safe_checks[key] = {"legacy": check}
+
         runs.append({
             "run_id": run_id,
             "persona_id": persona_id,
             "category": category,
             "status": status,
-            "transcript": [] if DEMO_AUTH_ENABLED else (transcript or []),
-            "db_checks": {} if DEMO_AUTH_ENABLED else (db_checks or {}),
-            "error_msg": (
-                "Evaluation details are withheld in the public demo."
-                if DEMO_AUTH_ENABLED and error_msg else (error_msg or "")
-            ),
+            # This route is public. Raw tool transcripts can contain full bank
+            # numbers and contact details, so they stay in the protected DB only.
+            "transcript": [],
+            "db_checks": safe_checks,
+            "error_msg": "Scenario execution failed; inspect protected records."
+            if error_msg else "",
             "executed_at": executed_at.strftime("%Y-%m-%d %H:%M:%S") if executed_at else ""
         })
 
@@ -1550,6 +1598,8 @@ def eval_dashboard():
         runs=runs,
         total_runs=total_runs,
         passed_runs=passed_runs,
+        total_assertions=total_assertions,
+        passed_assertions=passed_assertions,
         pass_rate=pass_rate,
         cat_counts=cat_counts
     )

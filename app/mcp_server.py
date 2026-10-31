@@ -330,7 +330,7 @@ def tool_attach_age_proof(mobile, file_content_base64=None, filename=None):
                 "Demo submissions remain disabled because durable document storage is unavailable."
             ),
         }
-        
+
     os.makedirs(portal.UPLOAD_DIR, exist_ok=True)
     saved_filename = f"{mobile}_{secrets.token_hex(4)}_{safe_name}"
     full_path = os.path.abspath(os.path.join(portal.UPLOAD_DIR, saved_filename))
