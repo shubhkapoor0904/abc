@@ -308,11 +308,14 @@ def tool_attach_age_proof(mobile, file_content_base64=None, filename=None):
         }
         
     try:
-        content = base64.b64decode(file_content_base64)
+        content = base64.b64decode(file_content_base64, validate=True)
     except Exception:
         return {"error": "Invalid base64 encoding."}
         
     safe_name = portal.sanitize_filename(filename or "age_proof.jpg")
+    candidate_path = os.path.join(portal.UPLOAD_DIR, safe_name)
+    if not portal.is_safe_upload_path(portal.UPLOAD_DIR, candidate_path):
+        return {"error": "Invalid filename path."}
     valid_magic, magic_err = portal.verify_file_magic(content, safe_name)
     if not valid_magic:
         return {"error": magic_err}
@@ -334,8 +337,10 @@ def tool_attach_age_proof(mobile, file_content_base64=None, filename=None):
     if not portal.is_safe_upload_path(portal.UPLOAD_DIR, full_path):
         return {"error": "Invalid filename path."}
     
-    with open(full_path, "wb") as fh:
-        fh.write(content)
+    try:
+        full_path = portal.write_upload_file(portal.UPLOAD_DIR, full_path, content)
+    except (OSError, ValueError):
+        return {"error": "Unable to safely store the uploaded document."}
         
     # Update draft
     conn = portal.get_db()
@@ -430,12 +435,12 @@ def tool_submit_application(mobile, confirmation_token):
         }
     if not confirmation_token:
         return {"error": "confirmation_token is required."}
-        
+
     conn = portal.get_db()
     cur = conn.cursor()
     cur.execute("SELECT mobile, draft_hash, used_at, created_at FROM submit_tokens WHERE token = %s", (confirmation_token.strip(),))
     tok_row = cur.fetchone()
-    
+
     if not tok_row or tok_row[0] != mobile:
         cur.close(); conn.close()
         return {"error": "Invalid or expired confirmation token."}
@@ -445,33 +450,33 @@ def tool_submit_application(mobile, confirmation_token):
     if tok_row[3] is not None and (portal.now_ist() - tok_row[3]).total_seconds() > 900:
         cur.close(); conn.close()
         return {"error": "Confirmation token has expired. Please call review_application again."}
-        
+
     cur.execute("SELECT fields, doc_path FROM applicant_drafts WHERE mobile = %s", (mobile,))
     draft_row = cur.fetchone()
     if not draft_row or not draft_row[0]:
         cur.close(); conn.close()
         return {"error": "Draft application missing."}
-        
+
     fields, doc_path = draft_row[0], draft_row[1]
     current_hash = hashlib.sha256(json.dumps(fields, sort_keys=True).encode("utf-8")).hexdigest()
-    
+
     if current_hash != tok_row[1]:
         cur.close(); conn.close()
         return {"error": "Draft details were modified after review. Please call review_application again."}
-        
+
     # Mark token used
     cur.execute("UPDATE submit_tokens SET used_at = %s WHERE token = %s", (portal.now_ist(), confirmation_token.strip()))
     conn.commit(); cur.close(); conn.close()
-    
+
     success, result, new_id = portal.submit_application_for(mobile, fields, doc_path, channel="agent")
     if not success:
         return {"error": result[0] if isinstance(result, list) else result}
-        
+
     # Clear draft
     conn = portal.get_db(); cur = conn.cursor()
     cur.execute("DELETE FROM applicant_drafts WHERE mobile = %s", (mobile,))
     conn.commit(); cur.close(); conn.close()
-    
+
     return {
         "status": "submitted",
         "application_number": result,
