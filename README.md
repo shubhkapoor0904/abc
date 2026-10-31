@@ -1,21 +1,34 @@
 # Sewa Setu
 
-Sewa Setu is an old-age pension portal with a citizen application flow, an admin and block-officer portal, OAuth-protected MCP servers, a scheduled approval job, and an evaluation dashboard. It can run locally with Docker Compose and is also associated with an existing Vercel deployment.
+Sewa Setu is an old-age pension portal with a citizen application flow, an admin and block-officer portal, OAuth-protected MCP servers, a scheduled approval job, and an evaluation dashboard.
 
-The existing Vercel project is `sewasetu-assistant-app`. Its configured production base URL is [https://sewasetu-assistant-app-eta.vercel.app](https://sewasetu-assistant-app-eta.vercel.app). The code in this repository and the deployed version may differ until a deployment is made. A successful local test does not by itself verify the live URL, its database connections, SMS delivery, or authenticated MCP requests.
+## Open the existing Vercel deployment
+
+- [Citizen Portal](https://sewasetu-assistant-app-eta.vercel.app/)
+- [Admin Dashboard](https://sewasetu-assistant-app-eta.vercel.app/admin/dashboard) — sign-in is required; an unauthenticated visit redirects to `/admin`.
+- [Evaluation Dashboard](https://sewasetu-assistant-app-eta.vercel.app/eval-dashboard)
+
+The existing Vercel project is `sewasetu-assistant-app`, with base URL [https://sewasetu-assistant-app-eta.vercel.app](https://sewasetu-assistant-app-eta.vercel.app). These links target that existing deployment. The deployed revision and environment settings can differ from this checkout; local checks do not verify live database connectivity, SMS delivery, or authenticated MCP requests.
+
+## Project overview
+
+The same route set can run locally with Docker Compose or on the existing Vercel deployment. Whether a route can complete an operation depends on the environment, authentication, configured databases, and current application mode.
 
 ## Current application behavior
 
-The application has two relevant operating modes:
+Authentication mode and upload mode are separate settings. The code currently supports these combinations:
 
-| Mode | Identity and OTP behavior | Upload and submission behavior |
+| Environment | Identity and OTP behavior | Upload and submission behavior |
 | --- | --- | --- |
-| Local development | Uses the local SMS gateway when `DEV_MODE=true`. OTPs can be checked in the local gateway inbox. | Uses the local uploads volume unless configured otherwise. |
-| Demo or validation-only | Accepts only the configured synthetic demo identities. The demo OTP is supplied separately to evaluators; no SMS is sent. | Validates the selected file but does not store it. Application submission is disabled. Form details are saved as drafts and appear in the admin dashboard under **Applicant Drafts (Not Submitted)**. |
+| Local development | With `APP_ENV=development` and `DEV_MODE=true`, OTPs are sent to the local simulated SMS gateway and can be checked in its inbox. The OTP route accepts a syntactically valid 10-digit number. | The development default is local upload storage. Files are kept in the local uploads volume. |
+| Demo | Requires `APP_ENV=demo` and `DEMO_AUTH_ENABLED=true`. Only the configured seeded synthetic identities are accepted; the shared demo OTP is provided separately and no SMS is sent. | Requires `UPLOAD_STORAGE_MODE=validation_only`. Files are checked but not saved, and application submission is blocked. |
+| Production, per the current code's startup checks | Requires `DEMO_AUTH_ENABLED=false` and `SMS_PROVIDER=twilio`. OTP delivery uses the configured Twilio account. A 10-digit number can be requested; successful delivery depends on valid provider configuration. | The current production startup check requires `UPLOAD_STORAGE_MODE=validation_only`, so files are not retained and applications cannot be submitted through the web form. |
 
-A draft is not an application. It has no application number or application status and is not included in application totals. The form saves draft details after each step, restores them for a returning applicant, and removes the draft after a successful application submission in a mode that supports submissions.
+Validation-only uploads and form drafts are independent: the form saves entered details after each step, restores them for a returning applicant, and lists them on the admin dashboard as **Applicant Drafts (Not Submitted)**. A draft has no application number or status and is not included in application totals. The current Vercel environment was not checked as part of this repository documentation update; verify its revision and variables before describing live OTP or submission behavior.
 
-## Run locally with Docker Compose
+## Local Development (Optional)
+
+Run the portal locally with Docker Compose if you want to inspect or modify the source without using the existing Vercel deployment.
 
 ### Requirements
 
@@ -23,7 +36,7 @@ A draft is not an application. It has no application number or application statu
 - Docker Desktop with Docker Compose
 - PowerShell on Windows, or an equivalent shell for the commands below
 
-### Configure and start
+### Configure and start Docker Compose
 
 From the repository root:
 
