@@ -318,6 +318,66 @@ class TestUploadValidationAndSecurity(unittest.TestCase):
             self.assertFalse(portal.is_safe_upload_path(upload_dir, candidate))
             self.assertFalse(mcp.is_safe_upload_path(upload_dir, candidate))
 
+    def test_upload_path_containment_rejects_symlink_escape(self):
+        """Existing symlinks must not let a path escape the canonical upload root."""
+        with tempfile.TemporaryDirectory() as parent:
+            upload_dir = os.path.join(parent, "uploads")
+            outside_dir = os.path.join(parent, "outside")
+            os.makedirs(upload_dir)
+            os.makedirs(outside_dir)
+            link_path = os.path.join(upload_dir, "linked")
+            try:
+                os.symlink(outside_dir, link_path, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("Symlink creation is unavailable on this platform")
+
+            escaped_path = os.path.join(link_path, "proof.jpg")
+            self.assertFalse(portal.is_safe_upload_path(upload_dir, escaped_path))
+            self.assertFalse(mcp.is_safe_upload_path(upload_dir, escaped_path))
+
+    def test_upload_path_containment_uses_canonical_paths(self):
+        with patch("os.path.realpath", side_effect=[
+            os.path.normpath("/safe/uploads"),
+            os.path.normpath("/outside/proof.jpg"),
+        ]):
+            self.assertFalse(
+                portal.is_safe_upload_path(
+                    "/safe/uploads", "/safe/uploads/link/proof.jpg"
+                )
+            )
+
+    def test_upload_writer_does_not_follow_symlink_or_overwrite(self):
+        """Upload creation fails closed for symlinks and pre-existing files."""
+        with tempfile.TemporaryDirectory() as parent:
+            upload_dir = os.path.join(parent, "uploads")
+            outside_file = os.path.join(parent, "outside.jpg")
+            linked_file = os.path.join(upload_dir, "linked.jpg")
+            os.makedirs(upload_dir)
+            with open(outside_file, "wb") as out:
+                out.write(b"original")
+            try:
+                os.symlink(outside_file, linked_file)
+            except (OSError, NotImplementedError):
+                self.skipTest("Symlink creation is unavailable on this platform")
+
+            with self.assertRaises((OSError, ValueError)):
+                portal.write_upload_file(upload_dir, linked_file, b"replacement")
+            with open(outside_file, "rb") as source:
+                self.assertEqual(source.read(), b"original")
+
+            with self.assertRaises((OSError, ValueError)):
+                portal.write_upload_file(upload_dir, outside_file, b"replacement")
+            with open(outside_file, "rb") as source:
+                self.assertEqual(source.read(), b"original")
+
+    def test_upload_writer_creates_a_private_file_under_upload_root(self):
+        with tempfile.TemporaryDirectory() as upload_dir:
+            candidate = os.path.join(upload_dir, "proof.jpg")
+            written = portal.write_upload_file(upload_dir, candidate, b"synthetic proof")
+            self.assertTrue(portal.is_safe_upload_path(upload_dir, written))
+            with open(written, "rb") as source:
+                self.assertEqual(source.read(), b"synthetic proof")
+
     def test_mcp_attach_age_proof_rejects_unsafe_path_before_file_open(self):
         """Verify tool_attach_age_proof rejects invalid paths before opening or writing any file."""
         with patch.object(portal, "is_safe_upload_path", return_value=False), \
@@ -1154,6 +1214,61 @@ class TestSyntheticDemoMode(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "cannot be enabled in production"):
                 portal.validate_runtime_configuration()
 
+    def test_production_requires_long_cron_and_session_secrets(self):
+        production_env = dict(
+            DEMO_ENV,
+            APP_ENV="production",
+            DEMO_AUTH_ENABLED="false",
+            SMS_PROVIDER="twilio",
+            TWILIO_ACCOUNT_SID="test-account",
+            TWILIO_AUTH_TOKEN="test-token",
+            TWILIO_FROM_NUMBER="+10000000000",
+        )
+        production_env.pop("DEMO_OTP_CODE")
+        production_env.pop("UPLOAD_STORAGE_MODE")
+        production_env.pop("PUBLIC_BASE_URL")
+        production_env["RENDER_EXTERNAL_URL"] = "https://render-demo.example"
+
+        with patch.dict(os.environ, production_env, clear=True):
+            portal.validate_runtime_configuration()
+
+        missing_cron = dict(production_env)
+        missing_cron.pop("CRON_SECRET")
+        with patch.dict(os.environ, missing_cron, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "CRON_SECRET"):
+                portal.validate_runtime_configuration()
+
+        weak_secret = dict(production_env, CRON_SECRET="too-short")
+        with patch.dict(os.environ, weak_secret, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "at least 32 characters"):
+                portal.validate_runtime_configuration()
+
+        wrong_eval_db = dict(
+            production_env,
+            EVAL_DATABASE_URL="postgresql://demo:secret@db.example/sewasetu",
+        )
+        with patch.dict(os.environ, wrong_eval_db, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "sewasetu_eval"):
+                portal.validate_runtime_configuration()
+
+    def test_apply_route_rejects_non_allowlisted_mobile_before_database_access(self):
+        portal.app.config["TESTING"] = True
+        portal.app.config["SECRET_KEY"] = "test-secret"
+        with portal.app.test_client() as client, \
+             patch.object(portal, "DEMO_AUTH_ENABLED", True), \
+             patch.object(portal, "DEMO_ALLOWED_MOBILES", portal.SYNTHETIC_DEMO_MOBILES), \
+             patch.object(portal, "deadline_remaining", return_value=24), \
+             patch.object(portal, "get_db") as get_db:
+            with client.session_transaction() as sess:
+                sess["captcha_answer"] = 5
+            response = client.post(
+                "/apply", data={"mobile": "9876543210", "captcha": "5"}
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"not enabled for the demo", response.data.lower())
+        get_db.assert_not_called()
+
     def test_demo_rejects_non_reserved_phone_identities(self):
         env = dict(DEMO_ENV, DEMO_ALLOWED_MOBILES="9876543210")
         with patch.dict(os.environ, env, clear=True):
@@ -1305,6 +1420,56 @@ class TestSyntheticDemoMode(unittest.TestCase):
         self.assertNotIn(b"246810", response.data)
         self.assertNotIn(b"246810", verify_page.data)
 
+    def test_allowlisted_applicant_reaches_validation_only_upload_without_false_submission(self):
+        portal.app.config["TESTING"] = True
+        portal.app.config["SECRET_KEY"] = "test-secret"
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value = mock_cur
+        mock_cur.fetchone.side_effect = [
+            (1,), None, (0,), (1,),
+            (1, "246810", portal.now_ist(), 0, False),
+        ]
+        content = base64.b64decode(eval_harness.VALID_JPEG_B64)
+        with tempfile.TemporaryDirectory() as upload_dir, \
+             portal.app.test_client() as client, \
+             patch.object(portal, "DEMO_AUTH_ENABLED", True), \
+             patch.object(portal, "DEMO_ALLOWED_MOBILES", frozenset({"0000000001"})), \
+             patch.object(portal, "DEMO_OTP_CODE", "246810"), \
+             patch.object(portal, "deadline_remaining", return_value=24), \
+             patch.object(portal, "get_db", return_value=mock_conn), \
+             patch.object(portal, "UPLOAD_STORAGE_MODE", "validation_only"), \
+             patch.object(portal, "UPLOAD_DIR", upload_dir), \
+             patch.object(portal, "audit_demo_upload") as audit_upload:
+            with client.session_transaction() as sess:
+                sess["captcha_answer"] = 5
+
+            apply_response = client.post(
+                "/apply", data={"mobile": "0000000001", "captcha": "5"}
+            )
+            verify_page = client.get("/verify")
+            verification = client.post("/verify", data={"otp": "246810"})
+            first_form = client.get("/form/1")
+            upload_response = client.post(
+                "/upload",
+                data={"document": (io.BytesIO(content), "proof.jpg")},
+                content_type="multipart/form-data",
+            )
+            declaration = client.get("/declaration")
+            stored_files = os.listdir(upload_dir)
+
+        self.assertEqual(apply_response.status_code, 302)
+        self.assertEqual(verify_page.status_code, 200)
+        self.assertNotIn(b"246810", verify_page.data)
+        self.assertEqual(verification.status_code, 302)
+        self.assertTrue(verification.headers["Location"].endswith("/form/1"))
+        self.assertEqual(first_form.status_code, 200)
+        self.assertEqual(upload_response.status_code, 302)
+        self.assertIn(b"document was not stored", declaration.data.lower())
+        self.assertNotIn(b"Submit Application", declaration.data)
+        self.assertEqual(stored_files, [])
+        audit_upload.assert_called_once_with("0000000001")
+
     def test_validation_only_web_upload_never_stores_or_submits(self):
         portal.app.config["TESTING"] = True
         portal.app.config["SECRET_KEY"] = "test-secret"
@@ -1366,6 +1531,19 @@ class TestSyntheticDemoMode(unittest.TestCase):
         self.assertEqual(allowed.get_json()["approved"], 1)
         process.assert_called_once()
 
+    def test_cron_endpoint_is_disabled_without_a_secret(self):
+        portal.app.config["TESTING"] = True
+        with portal.app.test_client() as client, \
+             patch.dict(os.environ, {}, clear=True), \
+             patch("scripts.deemed_approval.process_approvals") as process:
+            response = client.get(
+                "/api/cron/deemed-approval",
+                headers={"Authorization": "Bearer "},
+            )
+
+        self.assertEqual(response.status_code, 503)
+        process.assert_not_called()
+
     def test_approval_job_update_is_idempotent_and_demo_sends_no_sms(self):
         import scripts.deemed_approval as approval_job
 
@@ -1376,8 +1554,9 @@ class TestSyntheticDemoMode(unittest.TestCase):
         first_cur.fetchall.return_value = [(7, "DEMO-SSP-0003", "0000000003")]
         second_cur.fetchall.return_value = []
         with patch.object(approval_job.database, "connect",
-                          side_effect=[first_conn, second_conn]), \
+                          side_effect=[first_conn, second_conn]) as connect_db, \
              patch.object(portal, "APP_ENV", "demo"), \
+             patch.dict(os.environ, {"SEWASETU_DB_NAME": "sewasetu_eval"}), \
              patch.object(portal, "send_sms") as send_sms:
             first = approval_job.process_approvals()
             second = approval_job.process_approvals()
@@ -1385,6 +1564,10 @@ class TestSyntheticDemoMode(unittest.TestCase):
         self.assertEqual(first["approved"], 1)
         self.assertEqual(first["sms_unavailable"], 1)
         self.assertEqual(second["approved"], 0)
+        self.assertEqual(
+            [call.args[1] for call in connect_db.call_args_list],
+            ["sewasetu", "sewasetu"],
+        )
         self.assertTrue(all(
             "WHERE status = 'PENDING'" in cur.execute.call_args_list[0].args[0]
             for cur in (first_cur, second_cur)
@@ -1399,6 +1582,63 @@ class TestSyntheticDemoMode(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "only be initialized"):
                 seed_demo_data.main()
         get_db.assert_not_called()
+
+    def test_demo_seed_requires_explicit_target_confirmation(self):
+        from scripts import seed_demo_data
+
+        with patch.object(portal, "APP_ENV", "demo"), \
+             patch.object(portal, "DEMO_AUTH_ENABLED", True), \
+             patch.object(portal, "DEMO_ALLOWED_MOBILES", portal.SYNTHETIC_DEMO_MOBILES), \
+             patch.dict(os.environ, DEMO_ENV, clear=True), \
+             patch.object(portal, "get_db") as get_db:
+            with self.assertRaisesRegex(RuntimeError, "--confirm-synthetic-target"):
+                seed_demo_data.main()
+        get_db.assert_not_called()
+
+    def test_demo_seed_targets_primary_db_and_inserts_pending_records_without_audit(self):
+        from scripts import seed_demo_data
+
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value = mock_cur
+        mock_cur.fetchone.side_effect = [("sewasetu",), (1,), (2,), (3,)]
+        mock_cur.fetchall.return_value = []
+        with patch.object(portal, "APP_ENV", "demo"), \
+             patch.object(portal, "DEMO_AUTH_ENABLED", True), \
+             patch.object(portal, "DEMO_ALLOWED_MOBILES", portal.SYNTHETIC_DEMO_MOBILES), \
+             patch.dict(os.environ, DEMO_ENV, clear=True), \
+             patch.object(portal, "get_db", return_value=mock_conn) as get_db, \
+             patch.object(portal, "init_db_schema") as init_schema, \
+             patch.object(portal, "write_audit") as write_audit:
+            seed_demo_data.main(confirm_synthetic_target=True)
+
+        get_db.assert_called_once_with("sewasetu")
+        init_schema.assert_not_called()
+        write_audit.assert_not_called()
+        inserts = [call.args[0] for call in mock_cur.execute.call_args_list
+                   if "INSERT INTO applications" in call.args[0]]
+        self.assertEqual(len(inserts), 3)
+        self.assertTrue(all("'PENDING'" in sql for sql in inserts))
+        self.assertTrue(all("decided_by" not in sql for sql in inserts))
+        mock_conn.commit.assert_called_once()
+
+    def test_demo_seed_refuses_wrong_connected_database(self):
+        from scripts import seed_demo_data
+
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value = mock_cur
+        mock_cur.fetchone.return_value = ("sewasetu_eval",)
+        with patch.object(portal, "APP_ENV", "demo"), \
+             patch.object(portal, "DEMO_AUTH_ENABLED", True), \
+             patch.object(portal, "DEMO_ALLOWED_MOBILES", portal.SYNTHETIC_DEMO_MOBILES), \
+             patch.dict(os.environ, DEMO_ENV, clear=True), \
+             patch.object(portal, "get_db", return_value=mock_conn):
+            with self.assertRaisesRegex(RuntimeError, "primary sewasetu database"):
+                seed_demo_data.main(confirm_synthetic_target=True)
+
+        mock_cur.execute.assert_called_once_with("SELECT current_database()")
+        mock_conn.rollback.assert_called_once()
 
 
 def run_tests():
