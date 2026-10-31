@@ -19,7 +19,7 @@
 </style>
 
 <h2>Sewa Setu MCP Assistant — Evaluation Dashboard</h2>
-<p class="note">Automated persona evaluation results against the portal's live system of record and database assertions.</p>
+<p class="note">Automated persona results from the isolated evaluation database, with recorded tool and database assertions.</p>
 
 <div class="kpi-container">
   <div class="kpi-card">
@@ -32,7 +32,11 @@
   </div>
   <div class="kpi-card">
     <div class="kpi-value">{{ passed_runs }}</div>
-    <div class="kpi-label">Verified Assertions</div>
+    <div class="kpi-label">Passed Scenarios</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value">{{ passed_assertions }} / {{ total_assertions }}</div>
+    <div class="kpi-label">Assertions Passed / Checked</div>
   </div>
 </div>
 
@@ -86,25 +90,23 @@
     
     {% if r.db_checks %}
     <div style="margin-top: 10px;">
-      <b>Database Verification Checks:</b>
+      <b>Verified Assertions:</b>
       <ul style="margin: 4px 0 10px 20px; font-size: 13px;">
         {% for k, v in r.db_checks.items() %}
-          <li><code>{{ k }}</code>: {{ v }}</li>
+          <li>
+            <code>{{ k }}</code>:
+            {% if v.passed is defined %}
+              <span class="badge-{{ 'pass' if v.passed else 'fail' }}">{{ 'PASS' if v.passed else 'FAIL' }}</span>
+              expected <code>{{ v.expected }}</code>, got <code>{{ v.actual }}</code>
+            {% else %}
+              Prior run recorded a check without structured assertion details.
+            {% endif %}
+          </li>
         {% endfor %}
       </ul>
     </div>
     {% endif %}
-
-    <details style="margin-top: 10px;">
-      <summary style="cursor: pointer; font-size: 13px; font-weight: bold; color: #0b3d6e;">View Full Agent Tool Call Transcript</summary>
-      <div class="transcript-box">
-        {% for item in r.transcript %}
-          <div><b>[{{ item.role or item.type }}]:</b> {{ item.text or item.content or item }}</div>
-        {% else %}
-          <div>No transcript data attached.</div>
-        {% endfor %}
-      </div>
-    </details>
+    <p class="note" style="font-size: 12px;">Raw tool transcripts are kept out of this public dashboard to protect applicant details.</p>
   </div>
 </div>
 {% else %}
