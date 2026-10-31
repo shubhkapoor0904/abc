@@ -16,6 +16,7 @@ import base64
 import io
 import tempfile
 import unittest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from datetime import datetime, date, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -650,9 +651,14 @@ class TestTokenLifecycleAndAuthorization(unittest.TestCase):
 
 
 class TestDatabaseIsolation(unittest.TestCase):
+    def test_every_persona_declares_only_implemented_assertions(self):
+        for persona in eval_harness.PERSONAS:
+            unsupported = set(persona.get("assertions", {})) - eval_harness.SUPPORTED_ASSERTIONS
+            self.assertEqual(unsupported, set(), persona["id"])
+
     def test_eval_harness_aborts_on_non_eval_db(self):
         """Verify eval harness aborts if active database is anything other than sewasetu_eval."""
-        with patch.object(portal, "get_db") as mock_get_db:
+        with patch.object(portal, "get_eval_db") as mock_get_db:
             mock_conn = MagicMock()
             mock_cur = MagicMock()
             mock_get_db.return_value = mock_conn
@@ -665,6 +671,28 @@ class TestDatabaseIsolation(unittest.TestCase):
                 eval_harness.ensure_eval_db()
             self.assertIn("CRITICAL SAFETY VIOLATION", str(ctx.exception))
             self.assertIn("sewasetu_eval", str(ctx.exception))
+
+    def test_eval_harness_uses_only_explicit_eval_database_connection(self):
+        with patch.object(portal, "get_eval_db") as get_eval_db, \
+             patch.object(portal, "get_db") as get_operational_db:
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_cur.fetchone.return_value = ("sewasetu_eval",)
+            mock_conn.cursor.return_value = mock_cur
+            get_eval_db.return_value = mock_conn
+            eval_harness.ensure_eval_db()
+
+        get_eval_db.assert_called_once_with()
+        get_operational_db.assert_not_called()
+
+    def test_eval_harness_allocates_synthetic_identity_without_deleting(self):
+        mock_cur = MagicMock()
+        mock_cur.fetchone.return_value = (False,)
+        mobile = eval_harness.new_synthetic_mobile(mock_cur)
+
+        self.assertRegex(mobile, r"^000\d{7}$")
+        mock_cur.execute.assert_called_once()
+        self.assertNotIn("DELETE", mock_cur.execute.call_args.args[0].upper())
 
     def test_operational_and_evaluation_urls_are_routed_to_separate_databases(self):
         with patch.dict(os.environ, {
@@ -693,6 +721,17 @@ class TestDatabaseIsolation(unittest.TestCase):
             [call.args[1] for call in connect.call_args_list],
             ["sewasetu", "sewasetu_eval"],
         )
+
+    def test_schema_initialization_accepts_an_explicit_database_target(self):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value = mock_cur
+        mock_cur.fetchone.return_value = (0,)
+        with patch.object(portal, "get_db", return_value=mock_conn) as get_db, \
+             patch.object(portal, "APP_ENV", "development"):
+            portal.init_db_schema("sewasetu_eval")
+
+        get_db.assert_called_once_with("sewasetu_eval")
 
     def test_applicant_mcp_queries_use_the_authenticated_subject_as_owner(self):
         portal.app.config["TESTING"] = True
@@ -737,6 +776,108 @@ class TestDatabaseIsolation(unittest.TestCase):
 
 
 class TestDeploymentReadiness(unittest.TestCase):
+    @staticmethod
+    def _db_connection(fetchone_result):
+        conn = MagicMock()
+        cur = MagicMock()
+        cur.fetchone.return_value = fetchone_result
+        conn.cursor.return_value = cur
+        return conn
+
+    def test_applicant_and_officer_mcp_initialize_and_list_tools_across_requests(self):
+        portal.app.config["TESTING"] = True
+        applicant_claims = {"sub": "citizen:9876543210", "role": "citizen", "iat": 1}
+        officer_claims = {"sub": "officer:officer_sonari", "role": "officer", "iat": 1}
+        db_connections = [
+            self._db_connection(None), self._db_connection(None),
+            self._db_connection(("Sonari", "OFFICER")), self._db_connection(None),
+            self._db_connection(("Sonari", "OFFICER")), self._db_connection(None),
+        ]
+        with patch.object(
+            mcp.portal_oauth,
+            "verify_token",
+            side_effect=lambda token, audience: (
+                applicant_claims if token == "applicant-token" else officer_claims
+            ),
+        ), patch.object(portal, "get_db", side_effect=db_connections):
+            for endpoint, token, expected_name, required_tool in (
+                ("applicant", "applicant-token", "sewasetu-applicant-mcp", "get_scheme_info"),
+                ("officer", "officer-token", "sewasetu-officer-mcp", "get_queue"),
+            ):
+                client = portal.app.test_client()
+                client.environ_base["HTTP_ACCEPT"] = "application/json, text/event-stream"
+                client.environ_base["HTTP_MCP_PROTOCOL_VERSION"] = mcp.MCP_PROTOCOL_VERSION
+                headers = {"Authorization": "Bearer " + token}
+                initialized = client.post(
+                    "/mcp/" + endpoint,
+                    json={
+                        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {"protocolVersion": mcp.MCP_PROTOCOL_VERSION},
+                    },
+                    headers=headers,
+                )
+                listed = client.post(
+                    "/mcp/" + endpoint,
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                    headers=headers,
+                )
+
+                self.assertEqual(initialized.status_code, 200)
+                self.assertEqual(initialized.get_json()["result"]["serverInfo"]["name"], expected_name)
+                self.assertEqual(listed.status_code, 200)
+                self.assertIn(
+                    required_tool,
+                    [tool["name"] for tool in listed.get_json()["result"]["tools"]],
+                )
+
+    def test_mcp_rejects_invalid_and_expired_tokens(self):
+        portal.app.config["TESTING"] = True
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        now = int(datetime.now().timestamp())
+        expired_token = mcp.portal_oauth.jwt.encode(
+            {
+                "iss": mcp.portal_oauth.ISSUER,
+                "aud": mcp.portal_oauth.ISSUER + "/mcp/applicant",
+                "sub": "citizen:9876543210",
+                "role": "citizen",
+                "iat": now - 120,
+                "exp": now - 60,
+            },
+            private_key,
+            algorithm="RS256",
+        )
+        with portal.app.test_client() as client, patch.object(
+            mcp.portal_oauth, "signing_key", return_value=("test-key", private_key)
+        ):
+            client.environ_base["HTTP_ACCEPT"] = "application/json, text/event-stream"
+            client.environ_base["HTTP_MCP_PROTOCOL_VERSION"] = mcp.MCP_PROTOCOL_VERSION
+            for token in ("invalid-token", expired_token):
+                response = client.post(
+                    "/mcp/applicant",
+                    headers={"Authorization": "Bearer " + token},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                )
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.get_json()["error"], "invalid_token")
+
+    def test_mcp_rejects_revoked_token(self):
+        portal.app.config["TESTING"] = True
+        claims = {"sub": "citizen:9876543210", "role": "citizen", "iat": 1}
+        revoked_conn = self._db_connection((1,))
+        with portal.app.test_client() as client, \
+             patch.object(mcp.portal_oauth, "verify_token", return_value=claims), \
+             patch.object(portal, "get_db", return_value=revoked_conn):
+            client.environ_base["HTTP_ACCEPT"] = "application/json, text/event-stream"
+            client.environ_base["HTTP_MCP_PROTOCOL_VERSION"] = mcp.MCP_PROTOCOL_VERSION
+            response = client.post(
+                "/mcp/applicant",
+                headers={"Authorization": "Bearer revoked-token"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertIn("revoked", response.get_json()["error_description"])
+
     def test_eval_database_url_targets_isolated_database(self):
         with patch.dict(os.environ, {
             "APP_ENV": "production",
@@ -766,6 +907,17 @@ class TestDeploymentReadiness(unittest.TestCase):
 
         response.raise_for_status.assert_called_once()
         self.assertEqual(send.call_args.kwargs["data"]["To"], "+919876543210")
+
+    def test_evaluation_sms_suppression_is_scoped_and_makes_no_network_call(self):
+        with patch.object(portal, "APP_ENV", "production"), \
+             patch.object(portal, "SMS_PROVIDER", "twilio"), \
+             patch.object(portal.requests, "post") as send:
+            with portal.suppress_sms_for_evaluation():
+                result = portal.send_sms("0000000004", "Synthetic evaluation message")
+
+        self.assertEqual(result["status"], "suppressed")
+        send.assert_not_called()
+        self.assertFalse(portal._evaluation_sms_suppressed.get())
 
     def test_simulated_gateway_is_hidden_when_dev_mode_is_off(self):
         portal.app.config["TESTING"] = True
@@ -1000,6 +1152,37 @@ class TestDeploymentReadiness(unittest.TestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.get_json()["error"]["code"], -32600)
+        verify_auth.assert_not_called()
+
+    def test_mcp_post_rejects_unsupported_protocol_versions_before_auth(self):
+        portal.app.config["TESTING"] = True
+        with portal.app.test_client() as client, patch.object(
+            mcp, "verify_mcp_auth"
+        ) as verify_auth:
+            unsupported_header = client.post(
+                "/mcp/applicant",
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2099-01-01",
+                },
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+            unsupported_initialize = client.post(
+                "/mcp/officer",
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": mcp.MCP_PROTOCOL_VERSION,
+                },
+                json={
+                    "jsonrpc": "2.0", "id": 2, "method": "initialize",
+                    "params": {"protocolVersion": "2099-01-01"},
+                },
+            )
+
+        self.assertEqual(unsupported_header.status_code, 400)
+        self.assertEqual(unsupported_header.get_json()["error"], "unsupported_protocol_version")
+        self.assertEqual(unsupported_initialize.status_code, 400)
+        self.assertIn("Unsupported MCP protocol version", unsupported_initialize.get_json()["error"]["message"])
         verify_auth.assert_not_called()
 
 
@@ -1279,28 +1462,55 @@ class TestEvalDashboard(unittest.TestCase):
         self.assertIn(b">N/A</div>", response.data)
         self.assertNotIn(b"100.0%", response.data)
 
-    def test_demo_dashboard_redacts_transcripts_and_errors(self):
+    def test_public_dashboard_never_exposes_transcripts_or_raw_errors(self):
         portal.app.config["TESTING"] = True
         mock_conn = MagicMock()
         mock_cur = MagicMock()
         mock_cur.fetchall.return_value = [(
             "run-synthetic", "synthetic-persona", "demo", "FAIL",
             [{"text": "mobile 0000000001 bank 123456789012"}],
-            {"mobile": "0000000001"}, "private exception detail",
+            {"app_status": "Expected PENDING, Got PENDING"}, "private exception detail",
             portal.now_ist(),
         )]
         mock_conn.cursor.return_value = mock_cur
 
         with portal.app.test_client() as client, \
              patch.object(portal, "get_eval_db", return_value=mock_conn), \
-             patch.object(portal, "DEMO_AUTH_ENABLED", True):
+             patch.object(portal, "DEMO_AUTH_ENABLED", False):
             response = client.get("/eval-dashboard")
 
         self.assertEqual(response.status_code, 200)
         self.assertIn(b"0.0%", response.data)
-        self.assertIn(b"Evaluation details are withheld", response.data)
+        self.assertIn(b"Scenario execution failed; inspect protected records", response.data)
+        self.assertIn(b"Raw tool transcripts are kept out", response.data)
+        self.assertIn(b"Prior run recorded a check", response.data)
+        self.assertNotIn(b"0000000001", response.data)
         self.assertNotIn(b"private exception detail", response.data)
         self.assertNotIn(b"123456789012", response.data)
+
+    def test_dashboard_counts_only_structured_assertion_results(self):
+        portal.app.config["TESTING"] = True
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.fetchall.return_value = [(
+            "run-structured", "persona", "demo", "FAIL", [],
+            {
+                "app_count": {"expected": 1, "actual": 1, "passed": True},
+                "new_pending_count": {"expected": 1, "actual": 0, "passed": False},
+            },
+            "", portal.now_ist(),
+        )]
+        mock_conn.cursor.return_value = mock_cur
+
+        with portal.app.test_client() as client, \
+             patch.object(portal, "get_eval_db", return_value=mock_conn):
+            response = client.get("/eval-dashboard")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"1 / 2", response.data)
+        self.assertIn(b"new_pending_count", response.data)
+        self.assertIn(b"PASS", response.data)
+        self.assertIn(b"FAIL", response.data)
 
 
 DEMO_ENV = {
@@ -1349,11 +1559,25 @@ class TestSyntheticDemoMode(unittest.TestCase):
             TWILIO_FROM_NUMBER="+10000000000",
         )
         production_env.pop("DEMO_OTP_CODE")
-        production_env.pop("UPLOAD_STORAGE_MODE")
+        production_env["UPLOAD_STORAGE_MODE"] = "validation_only"
         production_env.pop("PUBLIC_BASE_URL")
         production_env["RENDER_EXTERNAL_URL"] = "https://render-demo.example"
 
         with patch.dict(os.environ, production_env, clear=True):
+            portal.validate_runtime_configuration()
+
+        for upload_mode in (None, "local"):
+            unsafe_upload_env = dict(production_env)
+            if upload_mode is None:
+                unsafe_upload_env.pop("UPLOAD_STORAGE_MODE", None)
+            else:
+                unsafe_upload_env["UPLOAD_STORAGE_MODE"] = upload_mode
+            with patch.dict(os.environ, unsafe_upload_env, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "UPLOAD_STORAGE_MODE=validation_only"):
+                    portal.validate_runtime_configuration()
+
+        validation_only_env = dict(production_env, UPLOAD_STORAGE_MODE="validation_only")
+        with patch.dict(os.environ, validation_only_env, clear=True):
             portal.validate_runtime_configuration()
 
         missing_cron = dict(production_env)
