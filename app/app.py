@@ -1110,13 +1110,17 @@ def form_step(step):
     if request.method == "POST":
         data = session.get("form_data", {})
         for k, v in request.form.items():
-            data[k] = v
+            if k != "return_to_preview":
+                data[k] = v
         session["form_data"] = data
+        if request.form.get("return_to_preview") == "1":
+            return redirect(url_for("declaration"))
         if step < 3:
             return redirect(url_for("form_step", step=step + 1))
         return redirect(url_for("upload"))
     return render_template("form_step%d.html" % step,
-                           data=session.get("form_data", {}), blocks=BLOCKS)
+                           data=session.get("form_data", {}), blocks=BLOCKS,
+                           return_to_preview=request.args.get("return_to_preview") == "1")
 
 
 @app.route("/upload", methods=["GET", "POST"])
