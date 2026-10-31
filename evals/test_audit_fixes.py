@@ -831,6 +831,24 @@ class TestDeploymentReadiness(unittest.TestCase):
                     [tool["name"] for tool in listed.get_json()["result"]["tools"]],
                 )
 
+    def test_browser_get_to_mcp_routes_shows_connection_instructions(self):
+        portal.app.config["TESTING"] = True
+        with portal.app.test_client() as client:
+            for endpoint, label in (("applicant", "Applicant MCP"), ("officer", "Officer MCP")):
+                response = client.get("/mcp/" + endpoint)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(label.encode(), response.data)
+                self.assertIn(b"OAuth bearer token required", response.data)
+                self.assertIn(mcp.MCP_PROTOCOL_VERSION.encode(), response.data)
+
+            event_stream = client.get(
+                "/mcp/applicant",
+                headers={"Accept": "text/event-stream"},
+            )
+
+        self.assertEqual(event_stream.status_code, 405)
+        self.assertEqual(event_stream.get_json()["error"], "method_not_allowed")
+
     def test_mcp_rejects_invalid_and_expired_tokens(self):
         portal.app.config["TESTING"] = True
         private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
