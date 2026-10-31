@@ -2,7 +2,9 @@
 {% block content %}
 <div class="steps"><b>Step 2 of 6:</b> Personal Details</div>
 <h2>Personal Details</h2>
+{% if return_to_preview %}<p class="note">Change the details you need. Your other saved details will stay as they are.</p>{% endif %}
 <form method="post">
+  {% if return_to_preview %}<input type="hidden" name="return_to_preview" value="1">{% endif %}
   <label>Full Name of Applicant (as per age proof document)</label>
   <input type="text" name="applicant_name" value="{{ data.get('applicant_name','') }}">
   <label>Date of Birth (DD/MM/YYYY)</label>
@@ -24,6 +26,6 @@
   <label>Late Husband's Name (only if widowed; optional)</label>
   <input type="text" name="husband_name" value="{{ data.get('husband_name','') }}">
   <p class="note">Name, date of birth, village, block and bank account are mandatory.</p>
-  <p><button class="btn" type="submit">Save &amp; Continue</button></p>
+  <p><button class="btn" type="submit">{% if return_to_preview %}Save changes &amp; return to preview{% else %}Save &amp; Continue{% endif %}</button></p>
 </form>
 {% endblock %}
