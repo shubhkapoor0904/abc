@@ -1,52 +1,78 @@
-# Sewa Setu Assistant — 3-Minute Loom Presentation Script
+# Sewa Setu Founder Walkthrough
 
-**Speaker:** Technical Lead / AI Architect  
-**Duration:** Exactly 3 Minutes (03:00)  
-**Format:** Face & Screen Recording  
+**Target length:** About 3 minutes
 
----
+**Format:** Screen recording with narration
 
-## Timed Video Script & Outline
+**Recording setup:** Use the current local build and synthetic data. The existing Vercel deployment may not yet include the latest draft-dashboard changes. Keep real applicant details, OTPs, passwords, bank details, and access tokens off screen.
 
-### 0:00 – 0:35 | Section 1: What Was Built (Screen: Architecture Diagram & Portal Home)
-> *"Hello! Today I'm presenting **Sewa Setu Assistant**, an AI-powered assistant layer built over Purvanchal's Old Age Pension Portal.
-> 
-> We transformed the portal into a complete OAuth 2.1 Authorization Server issuing RS256 tokens for citizens and block officers. On top of the portal, we built two separate streamable HTTP MCP servers: `/mcp/applicant` for citizens and `/mcp/officer` for departmental block officers.
-> 
-> The Flask portal remains our strict **System of Record**. Every action taken by an AI assistant flows through our shared core rule layer, guaranteeing complete policy parity."*
+## 0:00–0:20 — Start at the home page
 
----
+**Show:** Open the Sewa Setu home page. Point out the apply and status options.
 
-### 0:35 – 1:15 | Section 2: MCP Server Design & Security Controls (Screen: Code Editor showing `mcp_server.py`)
-> *"Let's look at the design across the two MCPs.
-> 
-> On the **Applicant MCP**, we kept tools minimal for small LLMs. Tools like `get_scheme_info` enforce reading scheme rules directly from config rather than memory. Applicants build drafts server-side, upload proof with magic-byte validation, and execute a two-phase review before submission. The mobile number is strictly bound to the OAuth token `sub` — no tool accepts a user-supplied mobile.
-> 
-> On the **Officer MCP**, block officers only see applications in their assigned block. Tools like `get_queue` sort cases by urgency before statutory auto-approval, and `decide_case` enforces mandatory rejection reason codes and flag acknowledgments."*
+**Say:**
 
----
+“Hello. I’m giving you a short tour of Sewa Setu, a pension-service portal built around two needs: making it straightforward for residents to start an application, and giving department staff a clear place to review work. I’ll use synthetic information in this walkthrough. This demo is in validation-only mode, so it does not create a submitted application.”
 
-### 1:15 – 2:05 | Section 3: Personas & Evaluation Plan (Screen: `/evals/personas.md` & Live Portal UI)
-> *"For testing, we invented **16 specific personas** reflecting real-world complexities:
-> 
-> For example, **Sewali Gogoi** (a 68-year-old widow whose grandson types for her), **Pramila Kalita** (who turns 60 today on Oct 7, 2026 — testing exact birthday eligibility), and **Moniram Bora** (who is 59 years and 11 months old, testing kind refusal with a re-application date).
-> 
-> We also tested shared family phones where a husband already has a live application, out-of-pilot block refusals for Namti, kiosk session isolation, and malicious prompt injection in applicant names."*
+## 0:20–0:50 — Begin a citizen application
 
----
+**Show:** Select **Apply for Pension**, use an allowed synthetic demo identity, then move through mobile verification and the personal, address, and bank sections. Do not show the demo code itself.
 
-### 2:05 – 2:45 | Section 4: Evaluation Findings & Changes Made (Screen: `/eval-dashboard` Live Demo)
-> *"Here is our public **Evaluation Dashboard** at `/eval-dashboard`. It displays database-backed audit assertions across our persona suite.
-> 
-> Our rigorous evals uncovered key edge cases that we hardened:
-> 1. **Timezone Drift:** The deemed-approval job used container local time instead of IST (`now_ist()`), which drifted SLA calculations. We fixed this across all scheduler queries.
-> 2. **Application Number Collisions:** High-volume submissions could trigger uniqueness violations. We implemented 8-digit cryptographic entropy and transaction savepoint retries in `create_application()`.
-> 3. **Upload Traversal & Incomplete Binaries:** We replaced basic extension checks with full binary magic-byte header/footer validation for PDF, PNG, and JPEG, token expiration, and filename sanitization.
-> 4. **Missing Rejection Tracking:** Rejection reasons were not stored in the database. We migrated `applications` to store `reason_code` and `reason_text` and displayed them directly on the citizen status portal."*
+**Say:**
 
----
+“The citizen flow begins with mobile verification, then collects personal, address, and payment details. In demo mode, verification uses the evaluator-provided code for configured synthetic identities; no SMS is sent. As each section is saved, the form details are kept as an applicant draft.”
 
-### 2:45 – 3:00 | Section 5: Conclusion & Demonstration
-> *"With 100% database assertion pass rates across our personas, Sewa Setu Assistant provides a robust, secure, and compassionate bridge for citizens and officers alike. Thank you!"*
+## 0:50–1:20 — Review and change one section
 
----
+**Show:** On the preview page, choose **Need to change** for one section, change one synthetic value, and select **Save changes & return to preview**. Point to another field that stayed the same.
+
+**Say:**
+
+“The preview gives the applicant a chance to correct a specific section. I’ll change one bank detail and return to the preview. The updated value is saved, and the personal and address details remain filled in. Applicants can resume their saved form later instead of entering everything again.”
+
+## 1:20–1:40 — Explain document validation
+
+**Show:** Open the document step or preview notice. If uploading a synthetic test file, show only the validation result and the “not stored” message.
+
+**Say:**
+
+“The current demo checks the document’s type and file signature, but it does not retain the upload. The preview says this clearly. Since an age-proof document is not stored, this mode does not submit a pension application.”
+
+## 1:40–2:10 — Show the admin dashboard
+
+**Show:** Sign in with local demo admin credentials. Point to **Applicant Drafts (Not Submitted)** and the synthetic applicant row. Show the label that separates drafts from application totals.
+
+**Say:**
+
+“From the staff side, the dashboard now makes saved applicant drafts visible by name, mobile, block, and last-saved time. These are clearly marked as drafts. They are not counted as applications, do not have application numbers, and cannot be approved or rejected as submitted cases.”
+
+## 2:10–2:30 — Show application review
+
+**Show:** Open the pending applications list only if it contains synthetic records; otherwise show the empty state. If present, open one synthetic record and point to its status and audit details.
+
+**Say:**
+
+“Submitted applications appear in their own status lists. Staff can search by mobile, review an application, and record an authorized decision. Block officers are limited to their assigned block. For this demo, I’m showing only synthetic records; a draft never appears here as a submitted application.”
+
+## 2:30–2:48 — Show the assistant integration
+
+**Show:** Show the applicant and officer MCP endpoint names in the project’s API or client configuration. If a local MCP client is ready, show `tools/list`; do not display bearer tokens.
+
+**Say:**
+
+“The assistant integration is split by role. The applicant MCP supports scheme questions, eligibility checks, and the applicant’s own draft and application tasks. The officer MCP supports block-scoped queues and case decisions. OAuth tokens establish the role before either server accepts tool requests.”
+
+## 2:48–3:00 — Close on evaluation
+
+**Show:** Open `/eval-dashboard`. Show persisted results if present; if it is empty, leave the empty state visible.
+
+**Say:**
+
+“Finally, the evaluation dashboard reads persisted runs from the separate evaluation database. It reports actual results and stays empty when no runs have been recorded. This walkthrough shows the current demo boundary; enabling real submissions requires approved durable document storage and production verification. Thank you.”
+
+## Before recording
+
+- Run the current local checkout so the saved-draft behavior matches the screens.
+- Use synthetic identities and synthetic values only.
+- Do not show OTPs, passwords, bearer tokens, database URLs, or real applicant data.
+- Do not describe a draft as submitted or use unverified evaluation metrics.
