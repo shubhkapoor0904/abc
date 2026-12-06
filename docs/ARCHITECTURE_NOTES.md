@@ -18,7 +18,7 @@ Every submission channel (Web UI, Applicant MCP, or Batch import) must execute t
 - **IFSC Code:** Required. Format must match `[A-Z]{4}0[A-Z0-9]{6}` (11 characters).
 - **Date of Birth & Age:** Must be formatted as `DD/MM/YYYY`. Age calculated against `now_ist().date()` on TODAY (2026-10-07 IST). Age must be **>= 60 years**.
 - **Age Proof Document:** Required (`doc_path` non-empty).
-- **Scheme Window:** `now_ist()` must be <= `SCHEME_DEADLINE` (`2026-10-31 23:59 IST`).
+- **Scheme Window:** `now_ist()` must be <= `SCHEME_DEADLINE` (defaults to `2027-03-31 23:59 IST`; configurable with `SCHEME_DEADLINE`).
 - **Active Application Limit:** Max 1 active application (`PENDING`, `APPROVED`, `DEEMED_APPROVED`) per mobile number. `WITHDRAWN` and `REJECTED` applications do not block fresh applications.
 
 ---

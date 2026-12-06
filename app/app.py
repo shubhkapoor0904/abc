@@ -84,8 +84,10 @@ SMS_GATEWAY_URL = os.environ.get(
 )
 OTP_VALIDITY_SECONDS = config.getint("app", "otp_validity_seconds")
 UPLOAD_DIR = os.environ.get("UPLOAD_DIR", config.get("app", "upload_dir"))
-SCHEME_DEADLINE = datetime.strptime(config.get("pension", "scheme_deadline"),
-                                    "%Y-%m-%d %H:%M")
+SCHEME_DEADLINE = datetime.strptime(
+    os.environ.get("SCHEME_DEADLINE", config.get("pension", "scheme_deadline")),
+    "%Y-%m-%d %H:%M",
+)
 MIN_AGE = config.getint("pension", "min_age")
 SLA_DAYS = config.getint("pension", "sla_days")
 
@@ -306,6 +308,11 @@ def deadline_remaining():
     if delta.total_seconds() <= 0:
         return None
     return int(delta.total_seconds() // 3600)
+
+
+def scheme_deadline_label():
+    """Return the configured application deadline in the portal's local timezone."""
+    return SCHEME_DEADLINE.strftime("%d %B %Y, %H:%M IST")
 
 
 def new_application_no():
@@ -816,7 +823,11 @@ def init_db_schema(database_name=None):
 
 @app.route("/")
 def index():
-    return render_template("index.html", hours_left=deadline_remaining())
+    return render_template(
+        "index.html",
+        hours_left=deadline_remaining(),
+        deadline_label=scheme_deadline_label(),
+    )
 
 
 @app.get("/healthz")
