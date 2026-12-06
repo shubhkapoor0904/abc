@@ -231,6 +231,14 @@ validate_runtime_configuration()
 # Cooldown (seconds) before a user may request another OTP
 OTP_RESEND_COOLDOWN = 60
 
+
+class OtpCooldownError(RuntimeError):
+    """A recent OTP is still active; carry its issue time into verification."""
+
+    def __init__(self, issued_at):
+        super().__init__("A verification code is already active for this number.")
+        self.issued_at = issued_at
+
 import logging
 _logdir = "/var/log/sewasetu"
 try:
@@ -703,7 +711,7 @@ def issue_otp(mobile):
             write_audit(cur, None, "DEMO_OTP_THROTTLED", "demo-auth:" + mobile, "cooldown")
             conn.commit()
             cur.close(); conn.close()
-            raise RuntimeError("Please wait before requesting another demo verification code.")
+            raise OtpCooldownError(latest[0])
         cur.execute(
             "SELECT count(*) FROM otps WHERE mobile = %s AND created_at > %s AND created_at <= %s",
             (mobile, issued_at - timedelta(hours=1), issued_at),
@@ -930,6 +938,14 @@ def apply():
             return render_template("apply.html", captcha_q=make_captcha())
         try:
             issue_otp(mobile)
+        except OtpCooldownError as exc:
+            # A prior request already created a usable demo OTP. Continue to
+            # verification instead of leaving the applicant on the apply form.
+            session.permanent = True
+            session["apply_mobile"] = mobile
+            session["otp_issued_at"] = exc.issued_at.isoformat()
+            flash("A verification code is already active. Enter the code supplied by the demo operator.")
+            return redirect(url_for("verify"))
         except (RuntimeError, PermissionError) as exc:
             flash(str(exc))
             return render_template("apply.html", captcha_q=make_captcha(),
@@ -1023,6 +1039,10 @@ def resend_otp():
 
     try:
         issue_otp(mobile)
+    except OtpCooldownError as exc:
+        session["otp_issued_at"] = exc.issued_at.isoformat()
+        flash("A verification code is already active. Enter that code; you can request another after the countdown.")
+        return redirect(url_for("verify"))
     except (RuntimeError, PermissionError) as exc:
         flash(str(exc))
         return redirect(url_for("verify"))
